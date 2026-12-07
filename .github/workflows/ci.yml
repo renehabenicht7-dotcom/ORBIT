@@ -15,7 +15,7 @@ permissions:
 jobs:
   build-and-test:
     name: Build and test
-    runs-on: ${{ github.ref == 'refs/heads/dev/r02-stability' && 'macos-26-intel' || 'macos-26' }}
+    runs-on: macos-26
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -26,14 +26,36 @@ jobs:
       - name: Test (Mac)
         run: |
           xcodebuild test -project iGreenLight.xcodeproj -scheme iGreenLight \
-            -derivedDataPath build -destination 'platform=macOS'
+            -derivedDataPath build -destination 'platform=macOS,arch=arm64'
+
+  stability-simulator:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/dev/r02-stability'
+    name: iOS Simulator and SDK 26 device compile
+    runs-on: macos-26-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Build (iOS Simulator)
-        if: ${{ !cancelled() }}
         run: |
           xcodebuild build -project iGreenLight.xcodeproj -scheme iGreenLight-iOS \
             -derivedDataPath build -destination 'generic/platform=iOS Simulator' \
             CODE_SIGNING_ALLOWED=NO
+
+      - name: Compile device with SDK 26 (no IPA)
+        if: ${{ !cancelled() }}
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          bash scripts/test-turbo-policy.sh
+          bash scripts/test-gta-session-policy.sh
+          bash scripts/test-turbo-telemetry.sh
+          xcodebuild build -project iGreenLight.xcodeproj -scheme iGreenLight-iOS \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/r02-device-26" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM=""
 
   stability-ios:
     if: github.event_name == 'push' && github.ref == 'refs/heads/dev/r02-stability'
