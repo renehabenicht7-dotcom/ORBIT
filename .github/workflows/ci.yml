@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev/r02-stability]
   pull_request:
 
 concurrency:
@@ -14,6 +14,7 @@ permissions:
 
 jobs:
   build-and-test:
+    if: github.ref != 'refs/heads/dev/r02-stability'
     name: Build and test
     runs-on: macos-26
     timeout-minutes: 30
@@ -37,3 +38,31 @@ jobs:
           xcodebuild build -project iGreenLight.xcodeproj -scheme iGreenLight-iOS \
             -derivedDataPath build -destination 'generic/platform=iOS Simulator' 2>&1 \
             | grep -E "\.swift:[0-9]+:[0-9]+: error:|\*\* BUILD"
+
+
+  stability-ios:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/dev/r02-stability'
+    name: iOS device compile only (no IPA)
+    runs-on: xcode-27
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Verify the iOS SDK and run focused Swift checks
+        run: |
+          xcodebuild -version
+          sdk="$(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "iOS SDK: $sdk"
+          test "${sdk%%.*}" -ge 27
+          bash scripts/test-turbo-policy.sh
+          bash scripts/test-gta-session-policy.sh
+          bash scripts/test-turbo-telemetry.sh
+
+      - name: Compile the device target without signing or packaging
+        run: |
+          xcodebuild -quiet build -project iGreenLight.xcodeproj -scheme iGreenLight-iOS \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/r02-compile-only" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM=""
