@@ -24,3 +24,12 @@ Die Entwicklung liegt auf dem separaten Zweig `turbo/r01`. Upstream blieb unver�
 - Nächster Schritt: Xcode-Workflow im eigenen Repository starten und die IPA lokal signieren. Dann auf iPhone 16 am Sharp Aquos mit vorhandenem HDMI-Adapter A/B testen: Latency gegen Turbo, gleiche Szene, gleiche Netzwerkverbindung und TV-Einstellung. Bild, Ton, Controller und Umstecken vor dem längeren Lauf prüfen. Erst danach Aussagen zu Fluss, Wärme oder tatsächlicher Verzögerung machen. Der Konsolen-Renderloop bleibt unverändert.
 
 Siehe [Build und Installation](docs/TURBO_INSTALL.md).
+
+## R02: GTA VI TV Mode (Quellcode-Stand, kein IPA-Build)
+
+- **Einfacher Einstieg:** Remote Play auf dem iPhone startet standardmäßig mit der GTA-TV-Policy. „Verbinden & spielen“ öffnet eine Konsolensitzung. Expertenmodus und Cloud Gaming bleiben separat; die Automatik überschreibt keine gespeicherten Expertenwerte.
+- **Session:** 1080p anfragen, H.264 bevorzugen mit Codec-Fallback, keine Transportexperimente, kein erzwungenes Pacing zusätzlich zu Turbo. Vorhandenes Debanding, Chroma-Rekonstruktion, moderate adaptive Schärfe und MetalFX Spatial beim Vergrößern. Kein HDR-Trick und keine neuen Modelle. Controller bevorzugt direkt an der Xbox, bereits am iPhone verbundene Pads bleiben nutzbar; Wechsel im Spielmenü.
+- **Bildausgabe:** automatisch zum erkannten externen Display und zurück. Ein Renderer. Der externe Renderpuffer wird im Seitenverhältnis auf maximal 1920×1080 begrenzt; der HDMI-Link selbst wird nicht umgeschaltet. iOS meldet Größe und maximale Bildrate, nicht den gemessenen HDMI-Takt.
+- **Diagnose:** bewusster Aufruf mit exportierbarer Kurzstatistik (keine Netzwerkadresse und kein Accountname), Turbo/ohne Zwischenbilder unter gleicher Streaming-Kette, bestätigte echte und erzeugte Präsentationen getrennt, P95 der Präsentationsabstände und App Pipeline Delay, beobachtete Thermik-Wechsel. App Pipeline Delay ist nicht Input-to-Photon.
+- **Geprüft:** Swift-Prüfungen für adaptive Engine-Policy, GTA-Sessionwerte und Diagnosemessung unter Linux, plus Swift-Syntaxchecks für iOS-Gerät, Simulator und macOS. Nicht mit Xcode kompiliert. Keine IPA, kein Test am iPhone/Xbox/Sharp. HUD-Masken und aggressivere Interpolation werden ohne Messdaten nicht aktiviert.
+- **Build-Sperre:** kein IPA-Workflow auf Push in R02. Der R01-Lauf wurde ohne Artefakt beendet. Nächster Hardwarevergleich: Xbox direkt am TV, dann auf gleicher iPhone-HDMI-Kette ohne und mit Turbo; danach 20–30 Minuten mit Turbo. Erst nach Freigabe den ersten IPA-Build auslösen.
