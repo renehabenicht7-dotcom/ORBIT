@@ -187,3 +187,21 @@ final class SpatialFillHUD {
         return (left, right, soft)
     }
 }
+
+/// Extra limits for copying parts of real frames over a synthetic frame. If the detector
+/// returns large or numerous regions (menus, or unconfirmed scenery), apply no mask.
+enum TurboHUDMask {
+    static func select(_ boxes: [HUDBox]) -> [HUDBox] {
+        let eligible = boxes.filter { b in
+            let w = b.x1 - b.x0, h = b.y1 - b.y0
+            let nearEdge = b.x0 <= 0.18 || b.x1 >= 0.82 || b.y0 <= 0.15 || b.y1 >= 0.85
+            return b.x0 >= 0 && b.y0 >= 0 && b.x1 <= 1 && b.y1 <= 1 && nearEdge &&
+                   w >= 0.02 && h >= 0.02 && w <= 0.32 && h <= 0.35 && w * h <= 0.08
+        }
+        let area = eligible.reduce(0.0) { $0 + ($1.x1 - $1.x0) * ($1.y1 - $1.y0) }
+        guard !eligible.isEmpty, eligible.count == boxes.count, eligible.count <= 3, area <= 0.12 else { return [] }
+        return eligible
+    }
+
+    static func usesPrevious(at phase: Float) -> Bool { phase < 0.5 }
+}

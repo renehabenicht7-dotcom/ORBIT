@@ -482,3 +482,14 @@ fragment float4 framegen_compose_fragment(VOut in [[stage_in]],
     }
     return total > 0.0 ? sum / total : t0.sample(s, in.uv);
 }
+
+// The base frame has already been drawn in the same pass. Only the scissored part
+// of the nearest original NV12 plane is blended over the synthetic frame.
+fragment float4 framegen_hud_fragment(VOut in [[stage_in]], texture2d<float> original [[texture(0)]],
+                                      constant float4 &box [[buffer(0)]],
+                                      constant float2 &feather [[buffer(1)]]) {
+    constexpr sampler s(filter::nearest, address::clamp_to_edge);
+    float2 distance = min(in.uv - box.xy, box.zw - in.uv);
+    float2 edge = smoothstep(float2(0.0), feather, distance);
+    return float4(original.sample(s, in.uv).rg, 0.0, edge.x * edge.y);
+}

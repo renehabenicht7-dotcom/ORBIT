@@ -206,6 +206,8 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
     /// Experimental: show a game that runs below 60 fps at up to 60, with generated frames in between (`FrameGenerator`).
     var frameGeneration: FrameGeneration { get { frameGenerator.mode } set { frameGenerator.mode = newValue; updatePacing() } }
     /// Keep the GPU busy between generated frames, which makes each one two to three times faster.
+    var frameGenerationHUDExperiment: Bool { get { frameGenerator.hudExperiment } set { frameGenerator.hudExperiment = newValue } }
+
     var frameGenerationKeepsGPUAwake: Bool { get { frameGenerator.keepGPUAwake } set { frameGenerator.keepGPUAwake = newValue } }
     /// Called (on any thread) once per new frame that reached the screen: its 90 kHz RTP timestamp, when it
     /// arrived from the decoder and when the display showed it (the time it was drawn when the system reports

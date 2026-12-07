@@ -149,6 +149,18 @@ final class FrameGenerator: @unchecked Sendable {
     private var turboGovernor = TurboFrameGovernor()
     private var turboEffectiveMode: FrameGeneration?
     private var turboWarmAt = -Double.infinity
+    private var wantsHUDExperiment = false // lock-protected; explicit opt-in
+    private var hudDetector: SpatialFillHUD?
+    private var hudAt: CFTimeInterval?
+    private var hudSize: (Int, Int)?
+    private var hudBoxes: [HUDBox] = []
+    private var hudAppliedFrames = 0
+
+    var hudExperiment: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return wantsHUDExperiment }
+        set { lock.lock(); wantsHUDExperiment = newValue; lock.unlock() }
+    }
+
     private var turboProduced = 0, turboDiscarded = 0
 
     /// `emit` is called for every frame to show, in order, on one of the generator's queues.
@@ -234,7 +246,8 @@ final class FrameGenerator: @unchecked Sendable {
     private func setStatus(_ text: String) { lock.lock(); currentStatus = text; lock.unlock() }
 
     private func setTurboStatus(_ text: String) {
-        setStatus("Turbo \(text) · \(turboProduced) sent / \(turboDiscarded) discarded")
+        let hud = hudExperiment ? " · HUD experiment: \(hudBoxes.count) regions / \(hudAppliedFrames) frames sent" : ""
+        setStatus("Turbo \(text) · \(turboProduced) sent / \(turboDiscarded) discarded\(hud)")
     }
 
     private func forget() {
@@ -248,6 +261,7 @@ final class FrameGenerator: @unchecked Sendable {
         turboEffectiveMode = nil
         turboWarmAt = -.infinity
         turboProduced = 0; turboDiscarded = 0
+        resetHUD(); hudAppliedFrames = 0
         #if !targetEnvironment(simulator)
         if #available(macOS 26.0, iOS 26.0, *) { (engineBox as? FrameInterpolationEngine)?.reset() }
         #endif
@@ -330,12 +344,13 @@ final class FrameGenerator: @unchecked Sendable {
     private func handleFrame(_ frame: RTCVideoFrame, rtp: UInt32, at time: CFTimeInterval, change: LumaChange?, behind: Bool) {
         lock.lock()
         backlog -= 1
-        let selectedMode = currentMode, background = isSuspended
+        let selectedMode = currentMode, background = isSuspended, hudEnabled = wantsHUDExperiment
         lock.unlock()
         // Switched off while this frame waited: the renderer has taken newer ones itself by now.
         guard selectedMode != .off else { return }
         let real = Output(frame: frame, rtp: rtp, arrivedAt: time, generated: false)
         guard !background else {
+            resetHUD()
             previous = nil
             pass(real)
             return
@@ -353,6 +368,7 @@ final class FrameGenerator: @unchecked Sendable {
             case .passthrough(let why): reason = why
             }
             if let reason {
+                resetHUD()
                 turboEffectiveMode = nil
                 previous = nil; holds = []; clock = FrameClock()
                 awake?.stop()
@@ -369,14 +385,23 @@ final class FrameGenerator: @unchecked Sendable {
         }
         guard let buffer = (frame.buffer as? RTCCVPixelBuffer)?.pixelBuffer, Self.readable(buffer) else {
             // Nothing to work on: not a picture in memory the GPU can read, or not 8-bit.
+            resetHUD()
             previous = nil
             setStatus("needs an 8-bit stream decoded in hardware")
             if selectedMode == .turbo { turboPass(real) } else { pass(real) }
             return
         }
+        if selectedMode == .turbo, hudEnabled, !behind, frame.rotation.rawValue == 0,
+           Int(frame.width) == CVPixelBufferGetWidth(buffer), Int(frame.height) == CVPixelBufferGetHeight(buffer),
+           let change, !change.isCut, Self.turboPressure() == .normal {
+            if !change.isRepeat { observeHUD(buffer, at: time) }
+        } else {
+            resetHUD()
+        }
         let ticks = previous == nil ? Int32(0) : Int32(truncatingIfNeeded: rtp &- previousRTP)
         // A break in the stream (the first frame, a stall, timestamps that jump): the clock starts over.
-        if previous == nil || ticks <= 0 || ticks > FrameCadence.moving.upperBound { clock = FrameClock() }
+        if previous == nil || ticks > FrameCadence.moving.upperBound { clock = FrameClock(); resetHUD() }
+        else if ticks <= 0 { clock = FrameClock() }
         let half = Double(FrameCadence.slot) / 90_000
         // How many generated frames a step is given room for: as many as the game's pictures lately had
         // stream frames between them (one at 30 fps, two at 20), when that happened more than once or twice.
@@ -436,10 +461,11 @@ final class FrameGenerator: @unchecked Sendable {
         // made together.
         let began = CACurrentMediaTime()
         let backs = Array(stride(from: min(slots - 1, depth), through: 1, by: -1))
-        let pictures: [CVPixelBuffer], plan: FrameGenPlan
+        let pictures: [CVPixelBuffer], plan: FrameGenPlan, hudApplied: Bool
+        let masks = (hudAt.map { time - $0 <= 0.4 } ?? false) ? hudBoxes : []
         switch engine.generate(previous: last, current: buffer, previousRTP: lastRTP, currentRTP: rtp, mode: mode,
-                               phases: backs.map { Float(1 - Double($0) * Double(FrameCadence.slot) / Double(ticks)) }) {
-        case .frames(let p, let q): pictures = p; plan = q
+                               phases: backs.map { Float(1 - Double($0) * Double(FrameCadence.slot) / Double(ticks)) }, hudBoxes: masks) {
+        case .frames(let p, let q, let applied): pictures = p; plan = q; hudApplied = applied
         case .unavailable(let why): skip(why); pass(real, at: due); return
         }
         let completed = CACurrentMediaTime()
@@ -479,11 +505,53 @@ final class FrameGenerator: @unchecked Sendable {
         averageDelay = averageDelay == 0 ? delay : averageDelay * 0.9 + delay * 0.1
         if selectedMode == .turbo {
             turboProduced += delivered
+            if hudApplied { hudAppliedFrames += delivered }
             setTurboStatus(String(format: "%@: %@, %.1f ms interpolation, %.0f ms real-frame wait", mode.rawValue, plan.summary, averageMs, averageDelay * 1000))
         } else {
             setStatus(String(format: "up to 60 fps, %@, %.1f ms a go, real frames %.0f ms later", plan.summary, averageMs, averageDelay * 1000))
         }
         #endif
+    }
+
+    private func resetHUD() {
+        hudDetector = nil
+        hudAt = nil
+        hudSize = nil
+        hudBoxes = []
+    }
+
+    /// Sparse 128×72 luma sample at no more than 8 Hz on the existing worker queue.
+    /// No ML inference, and never called in the default path.
+    private func observeHUD(_ buffer: CVPixelBuffer, at time: CFTimeInterval) {
+        let w = CVPixelBufferGetWidthOfPlane(buffer, 0), h = CVPixelBufferGetHeightOfPlane(buffer, 0)
+        guard w >= 128, h >= 72, w >= h else { resetHUD(); return }
+        if hudSize?.0 != w || hudSize?.1 != h || hudAt.map({ time - $0 > 0.4 }) == true {
+            resetHUD()
+            hudSize = (w, h)
+        }
+        let prior = hudAt
+        guard prior.map({ time - $0 >= 0.125 }) ?? true else { return }
+        let flags = CVPixelBufferLockFlags.readOnly
+        guard CVPixelBufferLockBaseAddress(buffer, flags) == kCVReturnSuccess else { resetHUD(); return }
+        let image: LumaImage? = {
+            defer { CVPixelBufferUnlockBaseAddress(buffer, flags) }
+            guard let base = CVPixelBufferGetBaseAddressOfPlane(buffer, 0) else { return nil }
+            let stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
+            let bytes = base.assumingMemoryBound(to: UInt8.self)
+            var img = LumaImage(width: 128, height: 72)
+            for y in 0..<72 {
+                let row = ((2*y + 1) * h / 144) * stride
+                for x in 0..<128 {
+                    img[x, y] = Float(bytes[row + (2*x + 1) * w / 256]) / 255
+                }
+            }
+            return img
+        }()
+        guard let image else { resetHUD(); return }
+        let detector = hudDetector ?? SpatialFillHUD()
+        hudDetector = detector
+        hudAt = time
+        hudBoxes = TurboHUDMask.select(detector.update(image, dt: prior.map { min(time - $0, 0.20) } ?? 0))
     }
 
     private static func turboPressure() -> TurboFrameGovernor.Pressure {
@@ -531,6 +599,9 @@ final class FrameInterpolationEngine: @unchecked Sendable {
     private var textureCache: CVMetalTextureCache?
     private let copyLuma: MTLRenderPipelineState, copyChroma: MTLRenderPipelineState
     private let composeLuma: MTLRenderPipelineState, composeChroma: MTLRenderPipelineState
+    private typealias HUDPipelines = (luma: MTLRenderPipelineState, chroma: MTLRenderPipelineState)
+    private var hudPipelines: HUDPipelines? // setup thread publishes under lock
+    private var triedHUDPipelines = false
 
     private let lock = NSLock()
     private var session: Session?
@@ -558,23 +629,49 @@ final class FrameInterpolationEngine: @unchecked Sendable {
         CVMetalTextureCacheCreate(nil, nil, device, nil, &textureCache)
     }
 
+    private func preparedHUDPipelines() -> HUDPipelines? {
+        lock.lock()
+        defer { lock.unlock() }
+        if !triedHUDPipelines {
+            triedHUDPipelines = true
+            setupQueue.async { [weak self] in self?.buildHUDPipelines() }
+        }
+        return hudPipelines
+    }
+
+    private func buildHUDPipelines() {
+        guard let lib = try? device.makeDefaultLibrary(bundle: .main) else { return }
+        func make(_ format: MTLPixelFormat) -> MTLRenderPipelineState? {
+            let d = MTLRenderPipelineDescriptor()
+            d.vertexFunction = lib.makeFunction(name: "fullscreen_vertex")
+            d.fragmentFunction = lib.makeFunction(name: "framegen_hud_fragment")
+            d.colorAttachments[0].pixelFormat = format
+            d.colorAttachments[0].isBlendingEnabled = true
+            d.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+            d.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+            return try? device.makeRenderPipelineState(descriptor: d)
+        }
+        guard let luma = make(.r8Unorm), let chroma = make(.rg8Unorm) else { return }
+        lock.lock(); hudPipelines = (luma, chroma); lock.unlock()
+    }
+
     /// The picture halfway between `previous` and `current` (same size and format, 8-bit biplanar), at their
     /// size. Blocks until the GPU is done. `.unavailable` while the model loads, and when it can't be done.
     func generate(previous: CVPixelBuffer, current: CVPixelBuffer, previousRTP: UInt32, currentRTP: UInt32, mode: FrameGeneration, phase: Float = 0.5) -> Result {
         switch generate(previous: previous, current: current, previousRTP: previousRTP, currentRTP: currentRTP, mode: mode, phases: [phase]) {
-        case .frames(let pictures, let plan): return .frame(pictures[0], plan)
+        case .frames(let pictures, let plan, _): return .frame(pictures[0], plan)
         case .unavailable(let why): return .unavailable(why)
         }
     }
 
     enum Results {
-        case frames([CVPixelBuffer], FrameGenPlan)
+        case frames([CVPixelBuffer], FrameGenPlan, hudApplied: Bool)
         case unavailable(String)
     }
 
     /// The pictures at `phases` of the way from `previous` to `current` (up to `maxPhases`, rising), in one go:
     /// two at thirds cost one and a half times what one of them does, not twice.
-    func generate(previous: CVPixelBuffer, current: CVPixelBuffer, previousRTP: UInt32, currentRTP: UInt32, mode: FrameGeneration, phases: [Float]) -> Results {
+    func generate(previous: CVPixelBuffer, current: CVPixelBuffer, previousRTP: UInt32, currentRTP: UInt32, mode: FrameGeneration, phases: [Float], hudBoxes: [HUDBox] = []) -> Results {
         guard !phases.isEmpty, phases.count <= Self.maxPhases else { return .unavailable("not for \(phases.count) pictures at once") }
         let w = CVPixelBufferGetWidth(current), h = CVPixelBufferGetHeight(current)
         guard let plan = FrameGenPlan(width: w, height: h, mode: mode) else { return .unavailable("not for a \(w)x\(h) picture") }
@@ -648,8 +745,14 @@ final class FrameInterpolationEngine: @unchecked Sendable {
         }
         guard let cmd = commandQueue.makeCommandBuffer() else { return .unavailable("no command buffer") }
         var outputs: [CVPixelBuffer] = []
-        for tiles in made {
-            guard let output = Self.buffer(from: s.outputPool), compose(tiles, into: output, plan, cmd, &keep) else { return .unavailable("no buffer for the picture") }
+        let hud = hudBoxes.isEmpty ? nil : preparedHUDPipelines()
+        var hudApplied = hud != nil
+        for (index, tiles) in made.enumerated() {
+            let original = TurboHUDMask.usesPrevious(at: phases[index]) ? previous : current
+            guard let output = Self.buffer(from: s.outputPool),
+                  let applied = compose(tiles, into: output, plan, cmd, &keep, original: original, boxes: hudBoxes, hud: hud)
+            else { return .unavailable("no buffer for the picture") }
+            hudApplied = applied && hudApplied
             outputs.append(output)
         }
         cmd.commit()
@@ -664,7 +767,7 @@ final class FrameInterpolationEngine: @unchecked Sendable {
                   kCVImageBufferChromaLocationTopFieldKey, kCVImageBufferChromaLocationBottomFieldKey] {
             if let v = CVBufferCopyAttachment(current, k, nil) { for output in outputs { CVBufferSetAttachment(output, k, v, .shouldPropagate) } }
         }
-        return .frames(outputs, plan)
+        return .frames(outputs, plan, hudApplied: hudApplied)
     }
 
     /// What went wrong in any of the tiles, from whichever thread says so.
@@ -781,7 +884,8 @@ final class FrameInterpolationEngine: @unchecked Sendable {
         return CVMetalTextureGetTexture(made)
     }
 
-    private func pass(_ cmd: MTLCommandBuffer, to target: MTLTexture, _ body: (MTLRenderCommandEncoder) -> Void) -> Bool {
+    private func pass(_ cmd: MTLCommandBuffer, to target: MTLTexture, afterDraw: ((MTLRenderCommandEncoder) -> Void)? = nil,
+                      _ body: (MTLRenderCommandEncoder) -> Void) -> Bool {
         let rpd = MTLRenderPassDescriptor()
         rpd.colorAttachments[0].texture = target
         rpd.colorAttachments[0].loadAction = .dontCare
@@ -789,6 +893,7 @@ final class FrameInterpolationEngine: @unchecked Sendable {
         guard let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else { return false }
         body(enc)
         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        afterDraw?(enc)
         enc.endEncoding()
         return true
     }
@@ -823,7 +928,9 @@ final class FrameInterpolationEngine: @unchecked Sendable {
         var count: SIMD4<Float>
     }
 
-    private func compose(_ tiles: [CVPixelBuffer], into output: CVPixelBuffer, _ plan: FrameGenPlan, _ cmd: MTLCommandBuffer, _ keep: inout [CVMetalTexture]) -> Bool {
+    /// nil: render failure; false: ordinary interpolation; true: both original HUD planes blended.
+    private func compose(_ tiles: [CVPixelBuffer], into output: CVPixelBuffer, _ plan: FrameGenPlan, _ cmd: MTLCommandBuffer,
+                         _ keep: inout [CVMetalTexture], original: CVPixelBuffer, boxes: [HUDBox], hud: HUDPipelines?) -> Bool? {
         let w = Float(plan.sourceWidth), h = Float(plan.sourceHeight)
         let rects = plan.tiles.map { SIMD4<Float>(Float($0.x) / w, Float($0.y) / h, Float($0.width) / w, Float($0.height) / h) }
         func rect(_ i: Int) -> SIMD4<Float> { rects[min(i, rects.count - 1)] }
@@ -833,16 +940,43 @@ final class FrameInterpolationEngine: @unchecked Sendable {
         var params = ComposeParams(rect: (rect(0), rect(1), rect(2), rect(3)),
                                    feather: SIMD4(fx / 4, fy / 4, fx > 0 ? 2 / fx : 1e6, fy > 0 ? 2 / fy : 1e6),
                                    count: SIMD4(Float(rects.count), 0, 0, 0))
+        var originals: [MTLTexture] = []
+        if hud != nil {
+            originals = (0..<2).compactMap { texture(original, plane: $0, target: false, &keep) }
+        }
+        let maskOn = originals.count == 2 && !boxes.isEmpty
         for (plane, pipeline) in [(0, composeLuma), (1, composeChroma)] {
+            let overlay: ((MTLRenderCommandEncoder) -> Void)?
+            if maskOn, let hud {
+                overlay = { enc in
+                    enc.setRenderPipelineState(plane == 0 ? hud.luma : hud.chroma)
+                    enc.setFragmentTexture(originals[plane], index: 0)
+                    self.drawHUD(boxes, width: originals[plane].width, height: originals[plane].height, enc: enc)
+                }
+            } else { overlay = nil }
             let sources = tiles.compactMap { texture($0, plane: plane, target: false, &keep) }
             guard sources.count == tiles.count, !sources.isEmpty, let target = texture(output, plane: plane, target: true, &keep),
-                  pass(cmd, to: target, { enc in
+                  pass(cmd, to: target, afterDraw: overlay, { enc in
                       enc.setRenderPipelineState(pipeline)
                       for i in 0..<4 { enc.setFragmentTexture(sources[min(i, sources.count - 1)], index: i) }
                       enc.setFragmentBytes(&params, length: MemoryLayout<ComposeParams>.stride, index: 0)
-                  }) else { return false }
+                  }) else { return nil }
         }
-        return true
+        return maskOn
+    }
+
+    private func drawHUD(_ boxes: [HUDBox], width: Int, height: Int, enc: MTLRenderCommandEncoder) {
+        for b in boxes {
+            let x = Int(floor(b.x0 * Double(width))), y = Int(floor(b.y0 * Double(height)))
+            let right = min(width, Int(ceil(b.x1 * Double(width)))), bottom = min(height, Int(ceil(b.y1 * Double(height))))
+            guard right > x, bottom > y else { continue }
+            enc.setScissorRect(MTLScissorRect(x: x, y: y, width: right - x, height: bottom - y))
+            var bounds = SIMD4<Float>(Float(b.x0), Float(b.y0), Float(b.x1), Float(b.y1))
+            var feather = SIMD2<Float>(min(0.012, (bounds.z - bounds.x) * 0.22), min(0.012, (bounds.w - bounds.y) * 0.22))
+            enc.setFragmentBytes(&bounds, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+            enc.setFragmentBytes(&feather, length: MemoryLayout<SIMD2<Float>>.stride, index: 1)
+            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        }
     }
 }
 #endif
