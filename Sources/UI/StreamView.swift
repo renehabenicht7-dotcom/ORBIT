@@ -48,6 +48,9 @@ struct StreamView: View {
     @EnvironmentObject var settings: AppSettings
     @Environment(\.dismiss) private var dismiss
     @State private var showStats = AppSettings.shared.showStats
+    #if os(iOS)
+    @ObservedObject private var externalOutput = TurboExternalVideo.shared
+    #endif
     @State private var isFullScreen = false
     /// The options panel (sliders button, or both sticks clicked on a controller).
     @State private var menuOpen = false
@@ -83,7 +86,7 @@ struct StreamView: View {
                     MetalVideoView(renderer: renderer, onClick: { session.mouse.capture() })
                     #else
                     MetalVideoView(renderer: renderer,
-                                   externalVideo: externalVideo && !session.phase.isTerminal,
+                                   externalVideo: (session.usesGTAAuto || externalVideo) && !session.phase.isTerminal,
                                    pinToTop: !wide && touchControls && !passive)
                     #endif
                 }
@@ -98,9 +101,13 @@ struct StreamView: View {
             #else
             floatingControls
             #endif
-            if showStats, session.phase == .streaming { statsOverlay }
-            if settings.frameCounter, session.phase == .streaming { frameCounterOverlay }
-            if settings.diagnosticsEnabled, settings.diagnosticsOverlay, session.phase == .streaming, !session.diagnosticsLines.isEmpty { diagnosticsOverlay }
+            if session.usesGTAAuto, session.phase == .streaming {
+                gtaStatus
+            } else {
+                if showStats, session.phase == .streaming { statsOverlay }
+                if settings.frameCounter, session.phase == .streaming { frameCounterOverlay }
+                if settings.diagnosticsEnabled, settings.diagnosticsOverlay, session.phase == .streaming, !session.diagnosticsLines.isEmpty { diagnosticsOverlay }
+            }
             if menuOpen { streamMenu }
             if let d = session.dialog { dialogCard(d) }
         }
@@ -216,13 +223,13 @@ struct StreamView: View {
 
     /// The controller is paired to the console itself: nothing here is sent to the game. Reads the setting so
     /// the view follows it when it is changed from the stream menu.
-    private var passive: Bool { settings.controllerOnConsole && session.sendsNoInput }
+    private var passive: Bool { session.sendsNoInput }
 
     private var streamMenu: StreamMenu {
         #if os(iOS)
-        StreamMenu(session: session, isOpen: $menuOpen, showStats: $showStats, touchControls: $touchControls)
+        StreamMenu(session: session, isOpen: $menuOpen, showStats: $showStats, gtaReport: gtaDiagnosticReport, touchControls: $touchControls)
         #else
-        StreamMenu(session: session, isOpen: $menuOpen, showStats: $showStats)
+        StreamMenu(session: session, isOpen: $menuOpen, showStats: $showStats, gtaReport: gtaDiagnosticReport)
         #endif
     }
 
@@ -291,6 +298,69 @@ struct StreamView: View {
         return right - left >= width ? (left + right) / 2 : right - width / 2
     }
     #endif
+
+    private var gtaDisplayLabel: String {
+        #if os(iOS)
+        switch externalOutput.status {
+        case .active(let display):
+            let resolution = display.width.flatMap { w in display.height.map { h in "\(w)×\(h)" } } ?? "Auflösung unbekannt"
+            let rate = display.maximumFPS.map { " · bis \($0) Hz laut iOS" } ?? ""
+            return "TV \(resolution)\(rate)"
+        case .waitingForDisplay: return "iPhone · TV nicht erkannt"
+        case .disabled: return "iPhone"
+        }
+        #else
+        return "Mac"
+        #endif
+    }
+
+    private var gtaDiagnosticReport: String {
+        let decoded = session.decodedSize.map { "\($0.0)×\($0.1)" } ?? "unbekannt"
+        let render = session.renderer?.turboDiagnosticsSummary ?? "Noch keine Messdaten"
+        let output: String
+        #if os(iOS)
+        if case .active(let display) = externalOutput.status {
+            let buffer = display.renderWidth.flatMap { w in display.renderHeight.map { h in "\(w)×\(h)" } } ?? "unbekannt"
+            output = "Renderpuffer: \(buffer); App-Taktziel: \(display.requestedFPS) Hz"
+        } else {
+            output = "Externer Ausgabemodus nicht aktiv"
+        }
+        #else
+        output = "Externer iPhone-Ausgabemodus nicht aktiv"
+        #endif
+        return """
+        GTA VI TV Mode
+        Status: \(session.gtaModeLabel)
+        Anzeige: \(gtaDisplayLabel)
+        \(output)
+        Video empfangen: \(decoded)
+        Netzwerk: \(session.gtaNetworkLabel)
+        Controller: \(passive ? "an Xbox" : "über App")
+        Thermik: \(session.gtaThermalLabel), \(session.gtaThermalTransitionCount) beobachtete Wechsel
+        Interpolation: \(session.renderer?.frameGenerationStatus ?? "unbekannt")
+        \(render)
+        App Pipeline Delay beginnt nach dem Decoding, keine Input-to-Photon-Messung.
+        """
+    }
+
+    private var gtaStatus: some View {
+        VStack {
+            Spacer()
+            VStack(alignment: .leading, spacing: 5) {
+                Text("\(gtaDisplayLabel) · \(session.gtaModeLabel)")
+                    .font(.caption.weight(.semibold))
+                Text("\(session.gtaNetworkLabel) · \(passive ? "Controller an Xbox" : "Controller über App")")
+                    .font(.caption2)
+            }
+            .foregroundStyle(.white)
+            .padding(8)
+            .background(.black.opacity(0.62), in: RoundedRectangle(cornerRadius: 9))
+            .allowsHitTesting(false)
+        }
+        .padding(.bottom, 10)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+        .allowsHitTesting(false)
+    }
 
     private var streamControls: StreamControls {
         #if os(iOS)
@@ -486,13 +556,15 @@ struct StreamMenu: View {
     let session: StreamSession
     @Binding var isOpen: Bool
     @Binding var showStats: Bool
+    let gtaReport: String
+    @State private var gtaDiagnosticsOpen = false
     #if os(iOS)
     @Binding var touchControls: Bool
     @AppStorage(TurboExternalVideo.settingKey) private var externalVideo = false
     #endif
     @EnvironmentObject var settings: AppSettings
     @Environment(\.dismiss) private var dismiss
-    private var passive: Bool { settings.controllerOnConsole && session.sendsNoInput }
+    private var passive: Bool { session.sendsNoInput }
     @State private var captureLabel = "Capture test frame"
 
     /// Saves the next decoded frame for the Spatial Fill harness; the row says where it went.
@@ -523,6 +595,26 @@ struct StreamMenu: View {
                 PadScrollView {
                     VStack(spacing: 6) {
                         XboxRow(id: "menu-resume", title: "Resume", action: { isOpen = false }) { Image(systemName: "play.fill").foregroundStyle(Xbox.brightGreen) }
+                        if session.usesGTAAuto {
+                            XboxRow(id: "gta-controller-route", title: passive ? "Controller über App nutzen" : "Controller an Xbox nutzen", action: {
+                                session.setGTAControllerOnPhone(passive)
+                                #if os(iOS)
+                                touchControls = passive && !GamepadInput.anyConnected
+                                #endif
+                            }) { Image(systemName: "gamecontroller").foregroundStyle(Xbox.secondaryText) }
+                            XboxRow(id: "gta-diagnostics", title: gtaDiagnosticsOpen ? "Diagnose ausblenden" : "Diagnose & Vergleich", action: { gtaDiagnosticsOpen.toggle() }) {
+                                Image(systemName: "waveform.path").foregroundStyle(Xbox.secondaryText)
+                            }
+                            if gtaDiagnosticsOpen {
+                                Text(gtaReport)
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(Xbox.secondaryText)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                ShareLink(item: gtaReport) { Label("Diagnose teilen", systemImage: "square.and.arrow.up") }
+                                XboxToggleRow(id: "gta-compare", title: "Vergleich ohne Zwischenbilder",
+                                              isOn: Binding(get: { session.gtaComparisonBypass }, set: { session.setGTAComparisonBypass($0) }))
+                            }
+                        } else {
                         if !passive {
                             XboxRow(id: "menu-guide", title: "Press the Xbox button", action: { isOpen = false; session.sendGuideButton() }) { Image(systemName: "xbox.logo").foregroundStyle(Xbox.secondaryText) }
                         }
@@ -570,6 +662,7 @@ struct StreamMenu: View {
                         XboxToggleRow(id: "menu-touch", title: "On-screen controls", disabled: passive, isOn: $touchControls)
                         #endif
                         XboxRow(id: "menu-keyframe", title: "Request keyframe", action: { session.requestKeyframe() }) { Image(systemName: "arrow.clockwise").foregroundStyle(Xbox.secondaryText) }
+                        }
                         XboxRow(id: "menu-disconnect", title: "Disconnect", action: { session.stop(); dismiss() }) { Image(systemName: "xmark.circle").foregroundStyle(Color(red: 1, green: 0.45, blue: 0.42)) }
                     }
                     .padding(.horizontal, 14).padding(.vertical, 8)

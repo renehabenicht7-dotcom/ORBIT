@@ -8,6 +8,7 @@ import ServiceManagement
 struct SettingsView: View {
     @EnvironmentObject var settings: AppSettings
     @EnvironmentObject var auth: AuthManager
+    @State private var showExpert = false
     @State private var showLog = false
     @State private var showLicenses = false
     #if os(iOS)
@@ -23,8 +24,25 @@ struct SettingsView: View {
             LogView { showLog = false }
         } else if showLicenses {
             LicensesView { showLicenses = false }
+        } else if settings.gtaTVMode && !showExpert {
+            gtaSettings
         } else {
             list
+        }
+    }
+
+    private var gtaSettings: some View {
+        PadScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                PageHeader(title: "GTA VI TV Mode") { EmptyView() }
+                Text("Bild, Zwischenbilder und TV-Ausgabe werden automatisch angepasst.")
+                    .foregroundStyle(Xbox.secondaryText)
+                XboxToggleRow(id: "toggle-gta-auto", title: "GTA VI TV Mode", detail: "Aus stellt die gewohnte Ansicht wieder her. Deine bisherigen Einstellungen bleiben erhalten.", isOn: $settings.gtaTVMode)
+                XboxRow(id: "gta-expert", title: "Diagnose & Experten", action: { showExpert = true }) {
+                    Image(systemName: "chevron.right").foregroundStyle(Xbox.secondaryText)
+                }
+            }
+            .padding(24)
         }
     }
 
@@ -200,13 +218,19 @@ struct SettingsView: View {
                 }
 
                 XboxSection(title: "Turbo & frame generation") {
+                    XboxToggleRow(id: "set-gta-auto", title: "GTA VI TV Mode", detail: "Die Automatik verwendet für Remote Play eigene Regeln und lässt deine Experteneinstellungen unverändert.", isOn: $settings.gtaTVMode)
+                    if settings.gtaTVMode {
+                        XboxRow(id: "expert-back", title: "Zurück zur einfachen Ansicht", action: { showExpert = false }) {
+                            Image(systemName: "chevron.left").foregroundStyle(Xbox.secondaryText)
+                        }
+                    }
                     XboxChoiceRow(id: "set-framegen", title: "Performance profile",
                                   detail: "Turbo adjusts interpolation to frame timing, workload, and heat. Latency leaves interpolation off; Balanced and Quality use the original fixed profiles. Requires an 8-bit stream and supported VideoToolbox hardware on iOS or macOS 26+. Generated pictures smooth motion but do not increase the game's own frame rate.",
                                   options: FrameGeneration.allCases, label: \.label, selection: $settings.frameGeneration)
                     let profile = TurboGameProfile.gtaVISeriesS
                     XboxRow(id: "set-gta-series-s", title: "Apply \(profile.title)", action: {
-                        settings.quality = profile.streamQuality
-                        settings.frameGeneration = profile.interpolation
+                        settings.gtaTVMode = true
+                        showExpert = false
                     }) { Image(systemName: "gamecontroller").foregroundStyle(Xbox.secondaryText) }
                     if settings.frameGeneration != .off {
                         XboxToggleRow(id: "set-framegen-awake", title: "Keep GPU responsive",

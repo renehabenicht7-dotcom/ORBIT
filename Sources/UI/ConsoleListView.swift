@@ -3,12 +3,13 @@ import SwiftUI
 struct ConsoleListView: View {
     @EnvironmentObject var auth: AuthManager
     @EnvironmentObject var library: LibraryModel
+    @EnvironmentObject var settings: AppSettings
     @Environment(\.startStream) private var startStream
 
     var body: some View {
         PadScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                PageHeader(title: "My consoles") {
+                PageHeader(title: settings.gtaTVMode ? "GTA VI TV Mode" : "My consoles") {
                     XboxButton(id: "consoles-refresh", title: "Refresh", systemImage: "arrow.clockwise", prominent: false) {
                         Task { await library.loadConsoles(auth) }
                     }
@@ -24,7 +25,7 @@ struct ConsoleListView: View {
                 } else {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 270), spacing: 18, alignment: .top)], spacing: 18) {
                         ForEach(library.consoles) { c in
-                            ConsoleCard(console: c) { startStream(StreamTarget(kind: .home, id: c.id, name: c.name)) }
+                            ConsoleCard(console: c, playLabel: settings.gtaTVMode ? "Verbinden & spielen" : "Start Remote Play") { startStream(StreamTarget(kind: .home, id: c.id, name: c.name)) }
                         }
                     }
                 }
@@ -37,6 +38,7 @@ struct ConsoleListView: View {
 
 struct ConsoleCard: View {
     let console: XboxConsole
+    var playLabel = "Start Remote Play"
     let onPlay: () -> Void
 
     var body: some View {
@@ -58,7 +60,7 @@ struct ConsoleCard: View {
                     Text(console.typeLabel).font(.callout).foregroundStyle(Xbox.secondaryText)
                     HStack(spacing: 6) {
                         Image(systemName: "play.fill")
-                        Text("Start Remote Play").fontWeight(.semibold)
+                        Text(playLabel).fontWeight(.semibold)
                     }
                     .font(.callout).foregroundStyle(focused ? Xbox.brightGreen : .white)
                     .padding(.top, 6)
