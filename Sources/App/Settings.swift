@@ -24,13 +24,24 @@ enum StreamQuality: String, CaseIterable, Identifiable, Codable {
     }
 }
 
-/// Remote Play identifies the console, not the game it is currently running.
+/// Session policy, not a bulk rewrite of the user's saved expert settings.
 enum TurboGameProfile: String {
     case gtaVISeriesS
 
+    static func forSession(isConsole: Bool, enabled: Bool) -> Self? {
+        isConsole && enabled ? .gtaVISeriesS : nil
+    }
+
     var title: String { "GTA VI · Xbox Series S" }
     var streamQuality: StreamQuality { .p1080 }
+    var requestedSize: (width: Int, height: Int) { (1920, 1080) }
     var interpolation: FrameGeneration { .turbo }
+    var upscaler: Upscaler { .metalFX }
+    var scaling: ScalingMode { .fit }
+    var spatialFill: SpatialFillMode { .off }
+    var codec: VideoCodecPreference { .h264Main }
+    var edr: EDRExpansion { .off }
+    var sharpness: Int { 2 }
 }
 
 enum ScalingMode: String, CaseIterable, Identifiable, Codable {
@@ -150,6 +161,11 @@ final class AppSettings: ObservableObject {
     @AppStorage("awdlOffWhileStreaming") var awdlOffWhileStreaming = true
     /// Seconds without the mouse moving after which the controls over the stream fade out; 0 keeps them.
     @AppStorage("controlsHideAfter") var controlsHideAfter = 3
+    #endif
+    #if os(iOS)
+    @AppStorage("turbo.gtaTVMode") var gtaTVMode = true
+    #else
+    @AppStorage("turbo.gtaTVMode") var gtaTVMode = false
     #endif
     @AppStorage("request1610") var request1610 = false
     @AppStorage("scaling") var scaling: ScalingMode = .fit

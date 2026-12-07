@@ -2,6 +2,7 @@ import SwiftUI
 #if os(macOS)
 import AppKit
 #elseif os(iOS)
+import AVFAudio
 import MetalKit
 import UIKit
 #endif
@@ -213,22 +214,69 @@ final class LibraryModel: ObservableObject {
 #if os(iOS)
 /// Routes the one stream drawable between the phone and the noninteractive external window.
 @MainActor
-final class TurboExternalVideo {
+final class TurboExternalVideo: ObservableObject {
+    struct DisplayInfo: Equatable {
+        /// System-reported screen mode in pixels. Not a measurement of the actual HDMI link timing.
+        let width: Int?
+        let height: Int?
+        /// Maximum reported by UIScreen, not the current link refresh.
+        let maximumFPS: Int?
+        /// Tick preference requested on the active Metal drawable.
+        let requestedFPS: Int
+        let renderWidth: Int?
+        let renderHeight: Int?
+        let audioOutputs: [String]
+    }
+
+    enum Status: Equatable {
+        case disabled
+        case waitingForDisplay
+        case active(DisplayInfo)
+    }
+
     static let shared = TurboExternalVideo()
     nonisolated static let settingKey = "turbo.externalVideo"
     private weak var phone: TurboVideoHostController?
     private weak var externalWindow: UIWindow?
-    private var videoView: MTKView?
+    private var videoView: TurboOutputMetalView?
     private weak var renderer: MetalVideoRenderer?
     private var enabled = false
     private var phoneAnchorY: Double = 0.5
+    @Published private(set) var status = Status.disabled
+    private var pendingStatus = Status.disabled
+    private var statusQueued = false
+    private var observers: [NSObjectProtocol] = []
+
+    private init() {
+        let center = NotificationCenter.default
+        for name in [UIScreen.modeDidChangeNotification, AVAudioSession.routeChangeNotification] {
+            observers.append(center.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.route() }
+            })
+        }
+    }
+
+    private func enqueueStatus(_ next: Status) {
+        pendingStatus = next
+        // Route changes also run from SwiftUI updateUIViewController; don't publish synchronously there.
+        guard !statusQueued && status != next else { return }
+        statusQueued = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.statusQueued = false
+            if self.status != self.pendingStatus { self.status = self.pendingStatus }
+        }
+    }
+
 
     func bind(_ controller: TurboVideoHostController, renderer: MetalVideoRenderer, enabled: Bool, pinToTop: Bool) {
         if self.renderer !== renderer || phone !== controller {
             self.videoView?.isPaused = true
             self.videoView?.delegate = nil
             self.videoView?.removeFromSuperview()
-            self.videoView = MTKView()
+            let metalView = TurboOutputMetalView()
+            metalView.onDrawableSizeChange = { [weak self] in self?.reportCurrentStatus() }
+            self.videoView = metalView
             self.renderer = renderer
             self.phone = controller
         }
@@ -261,27 +309,89 @@ final class TurboExternalVideo {
         route()
     }
 
+    private var externalDestination: UIView? {
+        guard enabled, phone != nil, videoView != nil else { return nil }
+        return externalWindow?.rootViewController?.view
+    }
+
     private func route() {
         let local = phone?.view
-        let external = enabled && local != nil && videoView != nil ? externalWindow?.rootViewController?.view : nil
-        externalWindow?.isHidden = external == nil
+        let external = externalDestination
+        if let externalWindow, external == nil { externalWindow.isHidden = true }
         phone?.externalIndicator.isHidden = external == nil
-        guard let renderer, let videoView, let destination = external ?? local else { return }
-        renderer.pictureAnchorY = external == nil ? phoneAnchorY : 0.5
-        guard videoView.superview !== destination else { return }
-        videoView.isPaused = true
-        videoView.removeFromSuperview()
-        videoView.frame = destination.bounds
-        videoView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        videoView.isUserInteractionEnabled = false
-        destination.insertSubview(videoView, at: 0)
-        renderer.configure(videoView)
-        if external != nil {
-            // The system negotiates HDMI timing; never request a faster draw tick than the display supports.
-            let maximum = externalWindow?.windowScene?.screen.maximumFramesPerSecond ?? 60
-            videoView.preferredFramesPerSecond = maximum > 0 ? min(60, maximum) : 60
+        guard let renderer, let videoView, let destination = external ?? local else {
+            reportCurrentStatus()
+            return
         }
-        videoView.isPaused = false
+        let isExternal = destination === external
+        renderer.pictureAnchorY = isExternal ? 0.5 : phoneAnchorY
+        if videoView.superview !== destination {
+            videoView.isPaused = true
+            videoView.removeFromSuperview()
+            videoView.frame = destination.bounds
+            videoView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            videoView.isUserInteractionEnabled = false
+            destination.insertSubview(videoView, at: 0)
+            renderer.configure(videoView)
+            videoView.limitToHD = isExternal
+            videoView.autoResizeDrawable = !isExternal
+            videoView.isPaused = false
+        }
+        if isExternal, let externalWindow {
+            externalWindow.isHidden = false
+            let maximum = externalWindow.windowScene?.screen.maximumFramesPerSecond ?? 0
+            let preferred = maximum > 0 ? min(maximum, 60) : 60
+            if videoView.preferredFramesPerSecond != preferred { videoView.preferredFramesPerSecond = preferred }
+            videoView.refreshDrawableForExternalScreen()
+        }
+        reportCurrentStatus()
+    }
+
+    private func reportCurrentStatus() {
+        guard enabled else { enqueueStatus(.disabled); return }
+        guard let externalDestination, let videoView, videoView.superview === externalDestination,
+              let screen = externalWindow?.windowScene?.screen else {
+            enqueueStatus(.waitingForDisplay)
+            return
+        }
+        let systemPixels = screen.currentMode?.size ?? screen.nativeBounds.size
+        let limit = screen.maximumFramesPerSecond
+        let rendered = videoView.drawableSize
+        let reported = DisplayInfo(width: Self.pixels(systemPixels.width), height: Self.pixels(systemPixels.height),
+                                   maximumFPS: limit > 0 ? limit : nil,
+                                   requestedFPS: videoView.preferredFramesPerSecond,
+                                   renderWidth: Self.pixels(rendered.width), renderHeight: Self.pixels(rendered.height),
+                                   audioOutputs: AVAudioSession.sharedInstance().currentRoute.outputs.map(\.portName))
+        enqueueStatus(.active(reported))
+    }
+
+    private static func pixels(_ value: CGFloat) -> Int? {
+        value.isFinite && value >= 1 ? Int(value.rounded()) : nil
+    }
+}
+
+/// Keep negotiated display timing intact. Resolution-only UIScreenMode cannot tell us whether switching
+/// system modes would silently drop a 60 Hz link to 30 Hz. Instead size the one drawable to fit 1080p.
+@MainActor
+private final class TurboOutputMetalView: MTKView {
+    var limitToHD = false
+    var onDrawableSizeChange: (() -> Void)?
+
+    override func layoutSubviews() {
+        let before = drawableSize
+        super.layoutSubviews()
+        refreshDrawableForExternalScreen()
+        if drawableSize != before { onDrawableSizeChange?() }
+    }
+
+    func refreshDrawableForExternalScreen() {
+        guard limitToHD, let screen = window?.windowScene?.screen else { return }
+        let width = bounds.width * screen.scale
+        let height = bounds.height * screen.scale
+        guard width >= 1, height >= 1 else { return }
+        let scale = min(1, min(1920 / width, 1080 / height))
+        let target = CGSize(width: (width * scale).rounded(.down), height: (height * scale).rounded(.down))
+        if drawableSize != target { drawableSize = target }
     }
 }
 
