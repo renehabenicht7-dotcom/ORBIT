@@ -43,6 +43,7 @@ final class StreamSession: ObservableObject {
     var usesGTAAuto: Bool { gameProfile != nil }
     @Published private(set) var gtaControllerOnPhone = false
     @Published private(set) var gtaComparisonBypass = false
+    @Published private(set) var gtaHUDExperiment = false
     private(set) var gtaThermalTransitionCount = 0
     private var lastGTAThermalState: ProcessInfo.ThermalState?
     private var streamQuality: StreamQuality { gameProfile?.streamQuality ?? settings.quality }
@@ -53,6 +54,12 @@ final class StreamSession: ObservableObject {
     func setGTAComparisonBypass(_ value: Bool) {
         guard usesGTAAuto, value != gtaComparisonBypass else { return }
         gtaComparisonBypass = value
+        applySettings()
+    }
+
+    func setGTAHUDExperiment(_ value: Bool) {
+        guard usesGTAAuto, value != gtaHUDExperiment else { return }
+        gtaHUDExperiment = value
         applySettings()
     }
 
@@ -594,6 +601,7 @@ final class StreamSession: ObservableObject {
             renderer?.spatialFillHUD = false
             renderer?.upscaler = profile.upscaler
             renderer?.frameGeneration = gtaComparisonBypass ? .off : profile.interpolation
+            renderer?.frameGenerationHUDExperiment = gtaHUDExperiment && !gtaComparisonBypass
             renderer?.frameGenerationKeepsGPUAwake = true // Turbo only uses short bursts.
             renderer?.frameCounter.enabled = true
             renderer?.turboDiagnosticsEnabled = true
