@@ -613,6 +613,10 @@ struct StreamMenu: View {
                                 ShareLink(item: gtaReport) { Label("Diagnose teilen", systemImage: "square.and.arrow.up") }
                                 XboxToggleRow(id: "gta-compare", title: "Vergleich ohne Zwischenbilder",
                                               isOn: Binding(get: { session.gtaComparisonBypass }, set: { session.setGTAComparisonBypass($0) }))
+                                XboxToggleRow(id: "gta-hud-experiment", title: "HUD-Schutz (Experiment)",
+                                              detail: "Schützt erkannte HUD-Bereiche in Zwischenbildern. Standardmäßig aus und noch nicht am iPhone getestet.",
+                                              disabled: session.gtaComparisonBypass,
+                                              isOn: Binding(get: { session.gtaHUDExperiment }, set: { session.setGTAHUDExperiment($0) }))
                             }
                         } else {
                         if !passive {
