@@ -5,18 +5,92 @@ import CoreVideo
 /// ones. The real frames are shown as they are; what the modes differ in is how the made-up one is computed.
 /// See `FrameGenerator`.
 enum FrameGeneration: String, CaseIterable, Identifiable, Codable {
-    case off, fastest, fast, balanced, sharp
+    case off, fastest, fast, balanced, sharp, turbo
     var id: String { rawValue }
     var label: String {
         switch self {
-        case .off: "Off"
+        case .off: "Latency · No generated frames"
         case .fastest: "Up to 60 fps, fastest (generated at 576p)"
         case .fast: "Up to 60 fps, fast (generated at 720p)"
-        case .balanced: "Up to 60 fps, balanced (generated at 75 % size, in tiles)"
-        case .sharp: "Up to 60 fps, sharp (full size, in tiles)"
+        case .balanced: "Balanced · 75% size, tiled"
+        case .sharp: "Quality · Full size, tiled"
+        case .turbo: "Turbo · Adaptive"
         }
     }
 }
+
+// BEGIN TURBO POLICY (also exercised without Apple frameworks by scripts/test-turbo-policy.sh)
+struct TurboFrameGovernor {
+    enum Pressure: Equatable { case normal, elevated, critical }
+    enum Route: Equatable {
+        case interpolate(FrameGeneration), passthrough(String)
+    }
+
+    private var reduced = false
+    private var lastPressure = -Double.infinity
+    private var slowStreak = 0
+    private var goodStreak = 0
+    private var nativeStreak = 0
+    private var nonNativeStreak = 0
+    private var native = false
+    private var lastRTP: UInt32?
+    private var previousWasRepeat = false
+
+    mutating func recordCadence(rtp: UInt32, repeated: Bool?) {
+        defer { lastRTP = rtp; previousWasRepeat = repeated == true }
+        guard let lastRTP, let repeated else {
+            nativeStreak = 0; nonNativeStreak = 0; native = false
+            return
+        }
+        let ticks = Int32(truncatingIfNeeded: rtp &- lastRTP)
+        guard (900...11_250).contains(ticks) else {
+            nativeStreak = 0; nonNativeStreak = 0; native = false
+            return
+        }
+        if (1200...1950).contains(ticks), !repeated, !previousWasRepeat {
+            nativeStreak = min(24, nativeStreak + 1)
+            nonNativeStreak = 0
+            if nativeStreak == 24 { native = true }
+        } else {
+            nonNativeStreak = min(3, nonNativeStreak + 1)
+            nativeStreak = 0
+            if nonNativeStreak == 3 { native = false }
+        }
+    }
+
+    mutating func route(at now: Double, pressure: Pressure) -> Route {
+        if pressure != .normal { lower(at: now) }
+        if pressure == .critical { return .passthrough("thermal protection") }
+        if native { return .passthrough("stream already near 60 fps") }
+        if reduced && pressure == .normal && now - lastPressure >= 30 && goodStreak >= 60 {
+            reduced = false
+            slowStreak = 0
+            goodStreak = 0
+        }
+        return .interpolate(reduced ? .fastest : .fast)
+    }
+
+    mutating func record(milliseconds: Double, at now: Double) {
+        guard milliseconds.isFinite, milliseconds >= 0 else { return }
+        if milliseconds > 12 {
+            slowStreak = min(4, slowStreak + 1)
+            goodStreak = 0
+            if slowStreak == 4 { lower(at: now) }
+        } else {
+            slowStreak = 0
+            goodStreak = milliseconds <= 8 ? min(60, goodStreak + 1) : 0
+        }
+    }
+
+    mutating func recordBacklog(at now: Double) { lower(at: now) }
+
+    private mutating func lower(at now: Double) {
+        reduced = true
+        lastPressure = now
+        goodStreak = 0
+    }
+}
+// END TURBO POLICY
 
 /// How one picture is cut up for the interpolator, which takes at most 1280×720 at a time.
 ///
@@ -49,7 +123,7 @@ struct FrameGenPlan: Hashable {
 
     /// Nil for `.off` and for a picture too small or oddly sized to work on.
     init?(width: Int, height: Int, mode: FrameGeneration) {
-        guard mode != .off, width >= 128, height >= 128, width % 2 == 0, height % 2 == 0 else { return nil }
+        guard mode != .off, mode != .turbo, width >= 128, height >= 128, width % 2 == 0, height % 2 == 0 else { return nil }
         sourceWidth = width; sourceHeight = height
         let capW = width >= height ? Self.maxLong : Self.maxShort, capH = width >= height ? Self.maxShort : Self.maxLong
         func down16(_ v: Double) -> Int { max(16, Int(v) / 16 * 16) }

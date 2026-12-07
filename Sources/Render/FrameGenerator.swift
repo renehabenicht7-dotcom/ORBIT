@@ -146,6 +146,10 @@ final class FrameGenerator: @unchecked Sendable {
     private var generating = false
     private var averageMs = 0.0
     private var generatedCount = 0
+    private var turboGovernor = TurboFrameGovernor()
+    private var turboEffectiveMode: FrameGeneration?
+    private var turboWarmAt = -Double.infinity
+    private var turboProduced = 0, turboDiscarded = 0
 
     /// `emit` is called for every frame to show, in order, on one of the generator's queues.
     init(device: MTLDevice, emit: @escaping (Output) -> Void) {
@@ -186,6 +190,7 @@ final class FrameGenerator: @unchecked Sendable {
                 // A real frame still waiting would come after frames the renderer has taken itself by then.
                 scheduled.removeAll()
                 currentStatus = newValue == .off ? "off" : "starting"
+                if newValue == .off || newValue == .turbo { awake?.stop() }
             }
             lock.unlock()
             emitLock.unlock()
@@ -219,12 +224,18 @@ final class FrameGenerator: @unchecked Sendable {
         backlog += 1
         let behind = backlog > 2
         let warm = keepsAwake && !isSuspended && currentMode != .off
+        let turbo = currentMode == .turbo
         lock.unlock()
-        if warm { awake?.stay() }
+        // Turbo warms only in short bursts after measured slow work, not for each decoded frame.
+        if warm && !turbo && engineNote.isEmpty { awake?.stay() }
         queue.async { [weak self] in self?.handle(frame, rtp: rtp, at: time, change: change, behind: behind) }
     }
 
     private func setStatus(_ text: String) { lock.lock(); currentStatus = text; lock.unlock() }
+
+    private func setTurboStatus(_ text: String) {
+        setStatus("Turbo \(text) · \(turboProduced) sent / \(turboDiscarded) discarded")
+    }
 
     private func forget() {
         holds = []
@@ -233,7 +244,13 @@ final class FrameGenerator: @unchecked Sendable {
         previous = nil
         generating = false
         averageMs = 0; generatedCount = 0
+        turboGovernor = TurboFrameGovernor()
+        turboEffectiveMode = nil
+        turboWarmAt = -.infinity
+        turboProduced = 0; turboDiscarded = 0
+        #if !targetEnvironment(simulator)
         if #available(macOS 26.0, iOS 26.0, *) { (engineBox as? FrameInterpolationEngine)?.reset() }
+        #endif
     }
 
     /// Passes `output` on now, after every frame still waiting for its time.
@@ -245,6 +262,25 @@ final class FrameGenerator: @unchecked Sendable {
         lock.unlock()
         for item in waiting { emit(item.output) }
         emit(output)
+        emitLock.unlock()
+    }
+
+    /// Avoid bursting stale intermediate frames when Turbo falls back to live passthrough.
+    private func turboPass(_ output: Output) {
+        emitLock.lock()
+        lock.lock()
+        let newestReal = scheduled.last { !$0.output.generated }?.output
+        let discarded = scheduled.lazy.filter { $0.output.generated }.count
+        scheduled.removeAll()
+        let active = currentMode == .turbo
+        lock.unlock()
+        if active {
+            // The new decoded frame supersedes all held frames.
+            seen.skipped += discarded
+            turboDiscarded += discarded
+            if newestReal != nil || discarded > 0 { seen.why = "turbo passthrough" }
+            emit(output)
+        }
         emitLock.unlock()
     }
 
@@ -294,21 +330,48 @@ final class FrameGenerator: @unchecked Sendable {
     private func handleFrame(_ frame: RTCVideoFrame, rtp: UInt32, at time: CFTimeInterval, change: LumaChange?, behind: Bool) {
         lock.lock()
         backlog -= 1
-        let mode = currentMode, background = isSuspended
+        let selectedMode = currentMode, background = isSuspended
         lock.unlock()
         // Switched off while this frame waited: the renderer has taken newer ones itself by now.
-        guard mode != .off else { return }
+        guard selectedMode != .off else { return }
         let real = Output(frame: frame, rtp: rtp, arrivedAt: time, generated: false)
         guard !background else {
             previous = nil
             pass(real)
             return
         }
+        var mode = selectedMode
+        if selectedMode == .turbo {
+            let now = CACurrentMediaTime(), pressure = Self.turboPressure()
+            turboGovernor.recordCadence(rtp: rtp, repeated: change?.isRepeat)
+            if pressure != .normal { awake?.stop() }
+            if behind { turboGovernor.recordBacklog(at: now) }
+            let route = turboGovernor.route(at: now, pressure: pressure)
+            let reason: String?
+            switch route {
+            case .interpolate(let profile): mode = profile; reason = engineNote.isEmpty ? nil : engineNote
+            case .passthrough(let why): reason = why
+            }
+            if let reason {
+                turboEffectiveMode = nil
+                previous = nil; holds = []; clock = FrameClock()
+                awake?.stop()
+                turboPass(real)
+                setTurboStatus("passthrough (\(reason))")
+                return
+            }
+            if turboEffectiveMode != mode {
+                turboEffectiveMode = mode
+                // Keep one upstream model resident. Switch only after sustained pressure or recovery.
+                recentMs = []; budget = 0; averageMs = 0; averageDelay = 0; generatedCount = 0
+                generating = false
+            }
+        }
         guard let buffer = (frame.buffer as? RTCCVPixelBuffer)?.pixelBuffer, Self.readable(buffer) else {
             // Nothing to work on: not a picture in memory the GPU can read, or not 8-bit.
             previous = nil
             setStatus("needs an 8-bit stream decoded in hardware")
-            pass(real)
+            if selectedMode == .turbo { turboPass(real) } else { pass(real) }
             return
         }
         let ticks = previous == nil ? Int32(0) : Int32(truncatingIfNeeded: rtp &- previousRTP)
@@ -320,7 +383,9 @@ final class FrameGenerator: @unchecked Sendable {
         let depth = (1...Self.maxDepth).last { d in holds.filter { $0 >= d }.count >= 3 } ?? 1
         // When this frame is due: its generated ones come before it, a 60th apart, the first once it can be
         // ready (they are made together), counting from when this frame would have arrived had nothing held it up.
-        let due = clock.arrived(rtp: rtp, at: time) + clock.margin + budget + Double(depth) * half
+        let scheduledDue = clock.arrived(rtp: rtp, at: time) + clock.margin + budget + Double(depth) * half
+        // Cap intentional holding from decoder arrival, not a claim about input-to-photon latency.
+        let due = selectedMode == .turbo ? min(scheduledDue, time + 0.036) : scheduledDue
 
         let isRepeat = previous != nil && (change?.isRepeat ?? false)
         if let change { lastChange = change }
@@ -353,13 +418,20 @@ final class FrameGenerator: @unchecked Sendable {
         // A step with no room for a picture in it (a 60 fps frame), or none to fill (a break).
         guard let last, ticks >= FrameCadence.long, ticks <= FrameCadence.moving.upperBound else { pass(real, at: due); return }
         guard engineNote.isEmpty else { skip(engineNote); pass(real, at: due); return }
+        #if targetEnvironment(simulator)
+        pass(real, at: due)
+        #else
         guard #available(macOS 26.0, iOS 26.0, *), let engine = engineBox as? FrameInterpolationEngine else { pass(real, at: due); return }
         guard CVPixelBufferGetWidth(last) == CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(last) == CVPixelBufferGetHeight(buffer),
               CVPixelBufferGetPixelFormatType(last) == CVPixelBufferGetPixelFormatType(buffer) else { skip("the picture changed size"); pass(real, at: due); return }
         // A new scene: nothing lies between the two pictures.
         if let change, change.isCut { pass(real, at: due); return }
         // Frames are waiting behind this one: its generated pictures would only make them wait longer.
-        guard !behind else { skip("behind: a generated frame left out"); pass(real, at: due); return }
+        guard !behind else {
+            skip("behind: a generated frame left out")
+            if selectedMode == .turbo { turboPass(real) } else { pass(real, at: due) }
+            return
+        }
         // The pictures of the stream frames before this one, as many as there is room for, the earliest first,
         // made together.
         let began = CACurrentMediaTime()
@@ -370,25 +442,58 @@ final class FrameGenerator: @unchecked Sendable {
         case .frames(let p, let q): pictures = p; plan = q
         case .unavailable(let why): skip(why); pass(real, at: due); return
         }
+        let completed = CACurrentMediaTime()
+        var delivered = 0
         for (back, picture) in zip(backs, pictures) {
+            let displayDue = due - Double(back) * half
+            if selectedMode == .turbo && displayDue < completed - 0.004 {
+                turboDiscarded += 1
+                skip("missed interpolation deadline")
+                continue
+            }
+            delivered += 1
             let midRTP = rtp &- UInt32(back) &* UInt32(FrameCadence.slot)
             let made = RTCVideoFrame(buffer: RTCCVPixelBuffer(pixelBuffer: picture), rotation: frame.rotation, timeStampNs: frame.timeStampNs)
             made.timeStamp = Int32(bitPattern: midRTP)
             pass(Output(frame: made, rtp: midRTP, arrivedAt: time, generated: true), at: due - Double(back) * half)
         }
         pass(real, at: due)
-        let ms = (CACurrentMediaTime() - began) * 1000
+        let ms = (completed - began) * 1000
+        if selectedMode == .turbo {
+            turboGovernor.record(milliseconds: ms, at: completed)
+            if (8...12).contains(ms), completed - turboWarmAt > 0.5,
+               keepGPUAwake, !suspended, Self.turboPressure() == .normal {
+                turboWarmAt = completed
+                awake?.stay(for: 0.040)
+            }
+        }
         recentMs.append(ms)
         if recentMs.count > 40 { recentMs.removeFirst() }
         averageMs = generatedCount == 0 ? ms : averageMs * 0.9 + ms * 0.1
-        generatedCount += pictures.count
-        seen.generated += pictures.count
+        generatedCount += delivered
+        seen.generated += delivered
         if !generating { generating = true; log("FrameGen", "generating up to 60 fps, \(plan.summary), first frame \(String(format: "%.1f", ms)) ms") }
         // No more than a frame's worth: slower than that, the frames come out late instead of later and later.
         budget = min(0.030, recentMs.sorted()[min(recentMs.count - 1, recentMs.count * 9 / 10)] / 1000 + 0.001)
         let delay = max(due, CACurrentMediaTime()) - time
         averageDelay = averageDelay == 0 ? delay : averageDelay * 0.9 + delay * 0.1
-        setStatus(String(format: "up to 60 fps, %@, %.1f ms a go, real frames %.0f ms later", plan.summary, averageMs, averageDelay * 1000))
+        if selectedMode == .turbo {
+            turboProduced += delivered
+            setTurboStatus(String(format: "%@: %@, %.1f ms interpolation, %.0f ms real-frame wait", mode.rawValue, plan.summary, averageMs, averageDelay * 1000))
+        } else {
+            setStatus(String(format: "up to 60 fps, %@, %.1f ms a go, real frames %.0f ms later", plan.summary, averageMs, averageDelay * 1000))
+        }
+        #endif
+    }
+
+    private static func turboPressure() -> TurboFrameGovernor.Pressure {
+        let info = ProcessInfo.processInfo
+        switch info.thermalState {
+        case .critical: return .critical
+        case .serious: return .elevated
+        case .nominal, .fair: return info.isLowPowerModeEnabled ? .elevated : .normal
+        @unknown default: return .elevated
+        }
     }
 
     /// 8-bit biplanar: what the comparison and the interpolator read.
