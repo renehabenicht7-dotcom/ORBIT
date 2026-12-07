@@ -30,8 +30,50 @@ enum ICEHelper {
     static func remoteCandidate(_ c: [String: Any]) -> (sdp: String, mid: String, index: Int32)? {
         guard let raw = c["candidate"] as? String, !raw.contains("end-of-candidates") else { return nil }
         let mid = (c["sdpMid"] as? String) ?? (c["sdpMid"] as? Int).map(String.init) ?? "0"
-        let index = Int32((c["sdpMLineIndex"] as? Int) ?? Int((c["sdpMLineIndex"] as? String) ?? "0") ?? 0)
+        let rawIndex = (c["sdpMLineIndex"] as? Int) ?? Int((c["sdpMLineIndex"] as? String) ?? "0") ?? 0
+        guard rawIndex >= 0, let index = Int32(exactly: rawIndex) else { return nil }
         return (stripPrefix(raw), mid, index)
+    }
+
+    /// Keep all service candidates. Add each equivalent, synthesized UDP IPv4 host endpoint at most once.
+    static func plannedRemoteCandidates(_ remote: [[String: Any]], extra: [(String, Int)]) -> [(sdp: String, mid: String, index: Int32)] {
+        let native = remote.compactMap(remoteCandidate)
+        struct Endpoint: Hashable {
+            let mid: String
+            let index: Int32
+            let ip: String
+            let port: Int
+        }
+        func canonicalIPv4(_ ip: String) -> String? {
+            guard isIPv4(ip) else { return nil }
+            return ip.split(separator: ".").compactMap { UInt8($0).map(String.init) }.joined(separator: ".")
+        }
+        var seen = Set<Endpoint>()
+        for candidate in native {
+            let parts = candidate.sdp.split(whereSeparator: { $0.isWhitespace })
+            guard parts.count >= 8, parts[1] == "1", parts[2].lowercased() == "udp",
+                  parts[6].lowercased() == "typ", parts[7].lowercased() == "host",
+                  let ip = canonicalIPv4(String(parts[4])), let port = Int(parts[5]), (1...65535).contains(port) else { continue }
+            seen.insert(Endpoint(mid: candidate.mid, index: candidate.index, ip: ip, port: port))
+        }
+        var result: [(sdp: String, mid: String, index: Int32)] = []
+        var foundation = 10
+        func add(_ ip: String, _ port: Int, _ mid: String, _ index: Int32) {
+            guard let ip = canonicalIPv4(ip), (1...65535).contains(port),
+                  seen.insert(Endpoint(mid: mid, index: index, ip: ip, port: port)).inserted else { return }
+            result.append((hostCandidate(foundation: foundation, ip: ip, port: port), mid, index))
+            foundation += 1
+        }
+        for candidate in native {
+            let parts = candidate.sdp.split(whereSeparator: { $0.isWhitespace })
+            if parts.count > 4, let decoded = teredo(String(parts[4])) {
+                add(decoded.ip, 9002, candidate.mid, candidate.index)
+                add(decoded.ip, decoded.port, candidate.mid, candidate.index)
+            }
+            result.append(candidate)
+        }
+        for (ip, port) in extra { add(ip, port, native.last?.mid ?? "0", native.last?.index ?? 0) }
+        return result
     }
 
     /// One of our candidates as the `/ice` endpoint takes it: what a browser's `RTCIceCandidate` serialises to, which is
@@ -71,7 +113,7 @@ enum ICEHelper {
     }
 
     static func isIPv4(_ s: String) -> Bool {
-        let p = s.split(separator: ".")
+        let p = s.split(separator: ".", omittingEmptySubsequences: false)
         return p.count == 4 && p.allSatisfy { UInt8($0) != nil }
     }
 }

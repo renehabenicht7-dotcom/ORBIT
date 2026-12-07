@@ -33,9 +33,9 @@ struct StreamStats {
 
     var freezeIsRecent: Bool { sinceFreeze.map { $0 < 10 } ?? false }
     var freezeLine: String {
-        var l = String(format: "freezes: %d (%.2f s frozen)", freezeCount, freezeSeconds)
-        if newFreezes > 0 { l += String(format: "  +%d now (%.2f s)", newFreezes, newFreezeSeconds) }
-        else if let t = sinceFreeze { l += String(format: "  last %.0f s ago", t) }
+        var l = String(format: "Standbilder: %d (%.2f s)", freezeCount, freezeSeconds)
+        if newFreezes > 0 { l += String(format: "  +%d neu (%.2f s)", newFreezes, newFreezeSeconds) }
+        else if let t = sinceFreeze { l += String(format: "  zuletzt vor %.0f s", t) }
         return l
     }
 }
@@ -51,11 +51,50 @@ final class StatsSampler {
     private var lastFreeze = FreezeCounters()
     private var lastFreezeTime: Double?
 
+    private var activeID: String?
+    private var lastInbound: [String: (frames: Double, bytes: Double)] = [:]
+
+    private func number(_ value: NSObject?) -> Double? {
+        guard let n = (value as? NSNumber)?.doubleValue, n.isFinite else { return nil }
+        return n
+    }
+
+    private func videoStreams(in report: RTCStatisticsReport) -> [(key: String, value: RTCStatistics)] {
+        report.statistics.filter { _, stats in
+            stats.type == "inbound-rtp" && (stats.values["kind"] as? String) == "video"
+        }.map { (key: $0.key, value: $0.value) }
+    }
+
+    /// Keep a stable decoder ID through ordinary stalls; prefer actual frame progress over background streams.
+    private func pick(_ video: [(key: String, value: RTCStatistics)]) -> (key: String, value: RTCStatistics)? {
+        func score(_ key: String, _ v: [String: NSObject]) -> (Int, Double, Int, Double, Double) {
+            let frames = number(v["framesDecoded"]) ?? 0, bytes = number(v["bytesReceived"]) ?? 0
+            let last = lastInbound[key]
+            let delta = max(0, frames - (last?.frames ?? frames))
+            let fps = number(v["framesPerSecond"]) ?? 0
+            return (delta > 0 ? 2 : fps > 0 ? 1 : 0, delta, key == activeID ? 1 : 0, frames, bytes)
+        }
+        return video.max {
+            let a = score($0.key, $0.value.values), b = score($1.key, $1.value.values)
+            return a == b ? $0.key > $1.key : a < b
+        }
+    }
+
+    func inboundVideo(in report: RTCStatisticsReport) -> RTCStatistics? {
+        let video = videoStreams(in: report)
+        return video.first { $0.key == activeID }?.value ?? pick(video)?.value
+    }
+
     func sample(_ report: RTCStatisticsReport) -> StreamStats {
         var s = StreamStats()
         let all = report.statistics
-        func num(_ v: NSObject?) -> Double? { (v as? NSNumber)?.doubleValue }
-        for (_, st) in all where st.type == "inbound-rtp" && (st.values["kind"] as? String) == "video" {
+        let video = videoStreams(in: report)
+        let selected = pick(video)
+        lastInbound = Dictionary(uniqueKeysWithValues: video.map { item in
+            (item.key, (number(item.value.values["framesDecoded"]) ?? 0, number(item.value.values["bytesReceived"]) ?? 0))
+        })
+        func num(_ v: NSObject?) -> Double? { number(v) }
+        if let (id, st) = selected {
             let v = st.values
             sampleCount += 1
             if sampleCount % 5 == 1 {
@@ -68,20 +107,28 @@ final class StatsSampler {
             s.jitterMs = (num(v["jitter"]) ?? 0) * 1000
             let bytes = num(v["bytesReceived"]) ?? 0
             let t = st.timestamp_us / 1_000_000
-            if lastTime > 0, t > lastTime { s.bitrateMbps = (bytes - lastBytes) * 8 / (t - lastTime) / 1_000_000 }
-            lastBytes = bytes; lastTime = t
             let dt = num(v["totalDecodeTime"]) ?? 0, fd = num(v["framesDecoded"]) ?? 0
-            if fd > lastFramesDecoded { s.decodeMs = (dt - lastDecodeTime) / (fd - lastFramesDecoded) * 1000 }
-            // As StatsExtractor's avgQp. Not every decoder reports qpSum.
-            let qp = num(v["qpSum"])
-            if let qp, let last = lastQpSum, fd > lastFramesDecoded, qp > last { s.avgQp = (qp - last) / (fd - lastFramesDecoded) }
-            lastQpSum = qp
-            lastDecodeTime = dt; lastFramesDecoded = fd
             let now = FreezeCounters(freezes: num(v["freezeCount"]) ?? 0, seconds: num(v["totalFreezesDuration"]) ?? 0, pauses: num(v["pauseCount"]) ?? 0,
                                      nack: num(v["nackCount"]) ?? 0, pli: num(v["pliCount"]) ?? 0, dropped: num(v["framesDropped"]) ?? 0,
                                      lost: num(v["packetsLost"]) ?? 0)
+            let comparable = activeID == id && lastTime > 0 && t > lastTime && bytes >= lastBytes &&
+                             dt >= lastDecodeTime && fd >= lastFramesDecoded &&
+                             now.freezes >= lastFreeze.freezes && now.seconds >= lastFreeze.seconds
+            if comparable {
+                s.bitrateMbps = (bytes - lastBytes) * 8 / (t - lastTime) / 1_000_000
+                if fd > lastFramesDecoded {
+                    s.decodeMs = (dt - lastDecodeTime) / (fd - lastFramesDecoded) * 1000
+                    if let qp = num(v["qpSum"]), let last = lastQpSum, qp >= last {
+                        s.avgQp = (qp - last) / (fd - lastFramesDecoded)
+                    }
+                }
+            } else {
+                lastFreezeTime = nil
+            }
+            activeID = id
+            lastBytes = bytes; lastTime = t; lastDecodeTime = dt; lastFramesDecoded = fd; lastQpSum = num(v["qpSum"])
             s.freezeCount = Int(now.freezes); s.freezeSeconds = now.seconds
-            if let line = now.report(since: lastFreeze, resolution: s.resolution, fps: s.fps) {
+            if comparable, let line = now.report(since: lastFreeze, resolution: s.resolution, fps: s.fps) {
                 s.newFreezes = Int(now.freezes - lastFreeze.freezes); s.newFreezeSeconds = now.seconds - lastFreeze.seconds
                 lastFreezeTime = t
                 // Nobody sees a freeze counter move: the log has to say when each one happened and what came with it.
@@ -93,9 +140,17 @@ final class StatsSampler {
             s.sinceFreeze = lastFreezeTime.map { t - $0 }
             if let cid = v["codecId"] as? String, let c = all[cid] { s.codec = (c.values["mimeType"] as? String ?? "-").replacingOccurrences(of: "video/", with: "") }
         }
-        for (_, st) in all where st.type == "candidate-pair" {
-            let v = st.values
-            guard (v["state"] as? String) == "succeeded", (v["nominated"] as? NSNumber)?.boolValue == true else { continue }
+        let transports = all.values.filter { $0.type == "transport" }
+        let transport = (selected?.value.values["transportId"] as? String).flatMap { all[$0] }
+            ?? (transports.count == 1 ? transports.first : nil)
+        let pairID = transport?.values["selectedCandidatePairId"] as? String
+        let nominated = all.values.filter {
+            $0.type == "candidate-pair" && ($0.values["state"] as? String) == "succeeded" &&
+                ($0.values["nominated"] as? NSNumber)?.boolValue == true
+        }
+        if let pair = pairID.flatMap({ all[$0] }) ?? (pairID == nil && nominated.count == 1 ? nominated.first : nil),
+           pair.type == "candidate-pair" {
+            let v = pair.values
             if let rtt = num(v["currentRoundTripTime"]) { s.rttMs = rtt * 1000 }
             if let rid = v["remoteCandidateId"] as? String, let r = all[rid]?.values {
                 let type = r["candidateType"] as? String ?? "?"

@@ -151,7 +151,7 @@ final class StreamSession: ObservableObject {
     private func run() async {
         guard renderer != nil else {
             log("Stream", "renderer setup failed: \(rendererError ?? "?")")
-            fail(rendererError ?? "The stream can't be drawn on this device.")
+            fail(rendererError ?? "Der Stream kann auf diesem Gerät nicht angezeigt werden.")
             return
         }
         do {
@@ -169,7 +169,7 @@ final class StreamSession: ObservableObject {
                 DiagnosticsRecorder.current = recorder
             }
             var api = SessionAPI(baseURL: base, gsToken: token.gsToken, kind: cloud ? .cloud : .home, deviceInfo: deviceInfo)
-            phase = .provisioning("Starting session…")
+            phase = .provisioning("Sitzung wird gestartet …")
             // In a task of its own, which stopping the session doesn't cancel: a cancelled request can still have
             // created the session on the server, and then nobody would know its path to delete it.
             let request = api, locale = settings.locale
@@ -205,7 +205,7 @@ final class StreamSession: ObservableObject {
             }
             try checkActive()
 
-            phase = .connecting("Negotiating WebRTC…")
+            phase = .connecting("Stream-Verbindung wird vorbereitet …")
             let rtc = try WebRTCClient(options: .init(codec: gameProfile?.codec ?? settings.codecPreference, onlyPreferredCodec: !usesGTAAuto && settings.codecOnlyPreferred,
                                                   maxVideoBitrateKbps: usesGTAAuto ? 0 : settings.maxVideoBitrateKbps, offerRTX: !usesGTAAuto && settings.offerRTX,
                                                   lowLatencyPlayout: !usesGTAAuto && settings.lowLatencyPlayout, fastAudioCatchUp: !usesGTAAuto && settings.fastAudioCatchUp,
@@ -227,7 +227,7 @@ final class StreamSession: ObservableObject {
             try await rtc.setRemoteAnswer(answer)
             try checkActive()
 
-            phase = .connecting("Exchanging ICE candidates…")
+            phase = .connecting("Verbindungswege werden geprüft …")
             let payload = await rtc.localCandidatePayload()
             try checkActive()
             let remote = try await api.exchangeICE(payload)
@@ -244,14 +244,14 @@ final class StreamSession: ObservableObject {
             }
 
             // ICE can connect while the candidates above are still being added; don't put the card back over the picture.
-            if case .connecting = phase { phase = .connecting("Connecting to \(cloud ? "xCloud" : "console")…") }
+            if case .connecting = phase { phase = .connecting("Verbindung \(cloud ? "zur Xbox-Cloud" : "zur Xbox") wird aufgebaut …") }
             startKeepalive()
             startStats()
             startFreezeWatch()
             startConnectTimeout()
         } catch is CancellationError {
             // Our own stop, normally. Anything else that cancels (a sign-out during the token refresh) must still end the session.
-            if !stopped { fail("The stream was cancelled.") }
+            if !stopped { fail("Der Stream wurde abgebrochen.") }
         } catch {
             // Stopping cancels the request in flight, which surfaces as URLError.cancelled, not a failure.
             if stopped { return }
@@ -272,17 +272,17 @@ final class StreamSession: ObservableObject {
             guard !self.stopped else { return }
             switch state {
             case "ReadyToConnect":
-                self.phase = .provisioning("Authorizing with console…")
+                self.phase = .provisioning("Anmeldung an der Xbox …")
             case "WaitingForResources":
                 guard !fetchedWait, self.target.kind == .cloud else { return }
                 fetchedWait = true
                 let w = try? await api.waitTime(titleId: self.target.id)
                 guard !self.stopped else { return }
                 if let secs = w?["estimatedTotalWaitTimeInSeconds"] as? Int {
-                    self.phase = .queued("In queue — about \(max(1, secs / 60)) min")
-                } else { self.phase = .queued("Waiting for a server…") }
+                    self.phase = .queued("Warteschlange: etwa \(max(1, secs / 60)) Min.")
+                } else { self.phase = .queued("Warte auf einen Server …") }
             default:
-                self.phase = .provisioning(state == "Provisioning" ? "Waking up \(self.target.kind == .home ? "console" : "server")…" : state)
+                self.phase = .provisioning(state == "Provisioning" ? "\(self.target.kind == .home ? "Xbox" : "Server") wird gestartet …" : state)
             }
         }
         log("Stream", "Provisioned")
@@ -303,24 +303,9 @@ final class StreamSession: ObservableObject {
     }
 
     private func addRemoteCandidates(_ remote: [[String: Any]], extra: [(String, Int)], rtc: WebRTCClient) async {
-        var foundation = 10
-        var defaultMid = "0"
-        var defaultIndex: Int32 = 0
-        for c in remote {
-            guard let (sdp, mid, index) = ICEHelper.remoteCandidate(c) else { continue }
-            defaultMid = mid; defaultIndex = index
-            let parts = sdp.split(separator: " ")
-            if parts.count > 4, parts[4].hasPrefix("2001"), let t = ICEHelper.teredo(String(parts[4])) {
-                log("ICE", "Teredo \(parts[4]) -> \(t.ip):\(t.port)")
-                await rtc.addRemoteCandidate(ICEHelper.hostCandidate(foundation: foundation, ip: t.ip, port: 9002), mid: mid, index: index)
-                await rtc.addRemoteCandidate(ICEHelper.hostCandidate(foundation: foundation + 1, ip: t.ip, port: t.port), mid: mid, index: index)
-                foundation += 2
-            }
-            await rtc.addRemoteCandidate(sdp, mid: mid, index: index)
-        }
-        for (ip, port) in extra {
-            await rtc.addRemoteCandidate(ICEHelper.hostCandidate(foundation: foundation, ip: ip, port: port), mid: defaultMid, index: defaultIndex)
-            foundation += 1
+        for candidate in ICEHelper.plannedRemoteCandidates(remote, extra: extra) {
+            guard !stopped, !Task.isCancelled else { return }
+            await rtc.addRemoteCandidate(candidate.sdp, mid: candidate.mid, index: candidate.index)
         }
     }
 
@@ -350,9 +335,9 @@ final class StreamSession: ObservableObject {
                 case .failed:
                     if self.rtc?.behindSymmetricNAT == true {
                         log("ICE", "failed behind a symmetric NAT: this network maps every destination to a different public port")
-                        self.fail("Could not connect. This network gives your device a different public address for every connection (symmetric NAT), which usually keeps the console from reaching it. Try another network or a VPN into your home network, or forward UDP port 9002 to the console on your router. If that is already set up, check that the console is on and Remote Play is enabled.")
+                        self.fail("Die Xbox ist über dieses Netz nicht erreichbar (symmetrisches NAT). Versuch es im selben WLAN wie die Xbox und prüfe, ob Remote Play aktiviert ist.")
                     } else {
-                        self.fail("Could not connect (ICE failed). Check that the console is reachable and Remote Play is enabled.")
+                        self.fail("Die Verbindung zur Xbox ist fehlgeschlagen. Prüfe, ob sie erreichbar und Remote Play aktiviert ist.")
                     }
                 case .disconnected:
                     log("Stream", "ICE disconnected (may recover)")
@@ -363,7 +348,7 @@ final class StreamSession: ObservableObject {
         rtc.onConnectionState = { [weak self] state in
             Task { @MainActor in
                 if state == .closed || state == .failed, let self, !self.phase.isTerminal, !self.stopped {
-                    self.fail("Connection closed")
+                    self.fail("Die Verbindung wurde getrennt.")
                 }
             }
         }
@@ -481,7 +466,7 @@ final class StreamSession: ObservableObject {
         Task { [weak self] in
             try? await Task.sleep(nanoseconds: 30_000_000_000)
             guard let self, !self.stopped, case .connecting = self.phase else { return }
-            self.fail("Could not connect within 30 seconds. Check that the console is reachable and Remote Play is enabled.")
+            self.fail("Nach 30 Sekunden kam keine Verbindung zustande. Prüfe, ob die Xbox erreichbar und Remote Play aktiviert ist.")
         }
     }
 
@@ -489,8 +474,9 @@ final class StreamSession: ObservableObject {
         statsTask = Task { [weak self] in
             while !Task.isCancelled {
                 do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { return }
-                guard let self, let rtc = self.rtc else { return }
+                guard let self, !self.stopped, let rtc = self.rtc else { return }
                 let report = await rtc.stats()
+                guard !Task.isCancelled, !self.stopped, self.rtc === rtc else { return }
                 if let rec = self.recorder {
                     rec.recordStats(report)
                     self.diagnosticsLines = rec.liveLines
@@ -521,8 +507,8 @@ final class StreamSession: ObservableObject {
                 guard self.freeze.suspects(sinceLastFrame: self.renderer?.secondsSinceLastFrame, fps: self.nominalFPS,
                                            active: self.canRecoverFreeze, now: CACurrentMediaTime()) else { continue }
                 let report = await rtc.stats()
-                guard !self.stopped, !Task.isCancelled else { return }
-                guard let v = report.statistics.values.first(where: { $0.type == "inbound-rtp" && ($0.values["kind"] as? String) == "video" })?.values,
+                guard !self.stopped, !Task.isCancelled, self.rtc === rtc else { return }
+                guard let v = self.statsSampler.inboundVideo(in: report)?.values,
                       let decoded = (v["framesDecoded"] as? NSNumber)?.doubleValue,
                       let bytes = (v["bytesReceived"] as? NSNumber)?.doubleValue else { continue }
                 guard let stall = self.freeze.observe(.init(bytes: bytes, framesDecoded: decoded), sinceLastFrame: self.renderer?.secondsSinceLastFrame,
@@ -667,7 +653,7 @@ final class StreamSession: ObservableObject {
         teardown()
     }
 
-    func stop(_ reason: String = "Disconnected") {
+    func stop(_ reason: String = "Getrennt") {
         guard !stopped else { return }
         log("Stream", "Stopping session")
         if !phase.isTerminal { phase = .ended(reason) }
