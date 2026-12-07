@@ -1,8 +1,17 @@
 name: Turbo iOS (unsigned)
-run-name: R02 iPhone test IPA (8025b57)
+run-name: R02 iPhone test IPA (8025b57, SDK ${{ inputs.ios_sdk }})
 
 on:
   workflow_dispatch:
+    inputs:
+      ios_sdk:
+        description: Apple iOS SDK major version
+        required: true
+        type: choice
+        default: '27'
+        options:
+          - '27'
+          - '26'
 
 permissions:
   contents: read
@@ -14,7 +23,9 @@ concurrency:
 jobs:
   unsigned-ipa:
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
-    runs-on: xcode-27
+    runs-on: ${{ inputs.ios_sdk == '27' && 'xcode-27' || 'macos-26-intel' }}
+    env:
+      REQUESTED_IOS_SDK: ${{ inputs.ios_sdk }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -31,7 +42,7 @@ jobs:
           xcrun metal --version
           sdk="$(xcrun --sdk iphoneos --show-sdk-version)"
           echo "iOS SDK: $sdk"
-          test "${sdk%%.*}" -ge 27
+          test "${sdk%%.*}" -eq "$REQUESTED_IOS_SDK"
           test "$(git rev-parse HEAD)" = 8025b57dab65e720eb7b979c6b76c30833dfaca9
           mkdir -p "$RUNNER_TEMP/turbo-ipa"
           {
