@@ -135,7 +135,7 @@ targets:
     info:
       path: Platforms/iOS/Info.plist
       properties:
-        CFBundleDisplayName: iGreenLight
+        CFBundleDisplayName: iGreenLight Turbo
         CFBundleShortVersionString: "0.6.7"
         CFBundleVersion: "14"
         LSApplicationCategoryType: public.app-category.games
@@ -147,6 +147,10 @@ targets:
         UILaunchScreen: {}
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
+          UISceneConfigurations:
+            UIWindowSceneSessionRoleExternalDisplayNonInteractive:
+              - UISceneConfigurationName: Turbo External Display
+                UISceneDelegateClassName: $(PRODUCT_MODULE_NAME).TurboExternalDisplaySceneDelegate
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft
@@ -165,7 +169,7 @@ targets:
     settings:
       base:
         PRODUCT_NAME: iGreenLight
-        PRODUCT_BUNDLE_IDENTIFIER: app.igreenlight.iGreenLight
+        PRODUCT_BUNDLE_IDENTIFIER: app.igreenlight.turbo
         SWIFT_OBJC_BRIDGING_HEADER: Platforms/iOS/Headers/Bridging-Header.h
         GENERATE_INFOPLIST_FILE: NO
         TARGETED_DEVICE_FAMILY: "1,2"
