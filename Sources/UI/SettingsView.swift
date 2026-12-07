@@ -199,14 +199,19 @@ struct SettingsView: View {
                                   isOn: $settings.frameTimingFeedback)
                 }
 
-                XboxSection(title: "Experimental: Frame generation") {
-                    XboxChoiceRow(id: "set-framegen", title: "Frame generation",
-                                  detail: "For games that run below 60 fps: generated pictures are shown between the real ones, so movement looks closer to 60 fps. The real frames are shown untouched, but about 25 to 40 ms later, so the game responds a little more slowly; leave it off for fast games. It follows the game's own frame timing, whatever its rate, and stays on until you switch it off: a 60 fps game gains nothing from it and is shown later all the same. Fast makes the generated picture at 720p and scales it up, so every second picture is softer on a 1080p or 1440p stream. Fastest does the same at 576p: softer still, and about half the work. Sharp makes it at full size in four overlapping tiles, which takes about four times as long. Balanced uses the same tiles at three quarters of the stream's size (about 1080p for a 1440p stream, about 810p for a 1080p one) and sits between the two. Needs macOS 26 or iOS 26 and an 8-bit stream. The stats overlay shows what it is doing.",
+                XboxSection(title: "Turbo & frame generation") {
+                    XboxChoiceRow(id: "set-framegen", title: "Performance profile",
+                                  detail: "Turbo adjusts interpolation to frame timing, workload, and heat. Latency leaves interpolation off; Balanced and Quality use the original fixed profiles. Requires an 8-bit stream and supported VideoToolbox hardware on iOS or macOS 26+. Generated pictures smooth motion but do not increase the game's own frame rate.",
                                   options: FrameGeneration.allCases, label: \.label, selection: $settings.frameGeneration)
+                    let profile = TurboGameProfile.gtaVISeriesS
+                    XboxRow(id: "set-gta-series-s", title: "Apply \(profile.title)", action: {
+                        settings.quality = profile.streamQuality
+                        settings.frameGeneration = profile.interpolation
+                    }) { Image(systemName: "gamecontroller").foregroundStyle(Xbox.secondaryText) }
                     if settings.frameGeneration != .off {
-                    XboxToggleRow(id: "set-framegen-awake", title: "Frame generation: keep the GPU awake",
-                                  detail: "A GPU that rests between frames is slow over the next one. Kept busy, it makes a generated frame two to three times faster, so the real frames are held back 15 to 25 ms less. Costs power, and warmth on a phone.",
-                                  isOn: $settings.frameGenerationKeepAwake)
+                        XboxToggleRow(id: "set-framegen-awake", title: "Keep GPU responsive",
+                                      detail: "Turbo uses short bursts only when measured work is getting slower. Fixed profiles retain the original behavior.",
+                                      isOn: $settings.frameGenerationKeepAwake)
                     }
                 }
 

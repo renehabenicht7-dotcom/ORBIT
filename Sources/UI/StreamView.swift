@@ -8,6 +8,7 @@ enum StreamWindow {
 }
 #else
 import GameController
+import UIKit
 #endif
 
 /// Owns a StreamSession for the lifetime of the stream window.
@@ -54,6 +55,7 @@ struct StreamView: View {
     @StateObject private var autoHide = ControlsAutoHide()
     #endif
     #if os(iOS)
+    @AppStorage(TurboExternalVideo.settingKey) private var externalVideo = false
     /// On-screen gamepad: on while no controller is connected (if the setting allows), or toggled from the controls.
     @State private var touchControls = AppSettings.shared.touchControls && !GamepadInput.anyConnected
     @State private var controllerConnected = GamepadInput.anyConnected
@@ -80,7 +82,9 @@ struct StreamView: View {
                     #if os(macOS)
                     MetalVideoView(renderer: renderer, onClick: { session.mouse.capture() })
                     #else
-                    MetalVideoView(renderer: renderer)
+                    MetalVideoView(renderer: renderer,
+                                   externalVideo: externalVideo && !session.phase.isTerminal,
+                                   pinToTop: !wide && touchControls && !passive)
                     #endif
                 }
             }
@@ -181,8 +185,6 @@ struct StreamView: View {
         screenBehaviour(view)
             .onGeometryChange(for: Bool.self) { $0.size.width >= $0.size.height } action: { wide = $0 }
             .background(SceneOrientationReader { cameraOnRight = $0 == .landscapeLeft })
-            // Taller than wide with the on-screen gamepad up: the picture goes to the top, the gamepad sits below it.
-            .onChange(of: !wide && touchControls && !passive, initial: true) { _, top in session.renderer?.pictureAnchorY = top ? 0 : 0.5 }
             .onReceive(NotificationCenter.default.publisher(for: .GCControllerDidConnect)) { _ in
                 controllerConnected = true
                 touchControls = false
@@ -486,6 +488,7 @@ struct StreamMenu: View {
     @Binding var showStats: Bool
     #if os(iOS)
     @Binding var touchControls: Bool
+    @AppStorage(TurboExternalVideo.settingKey) private var externalVideo = false
     #endif
     @EnvironmentObject var settings: AppSettings
     @Environment(\.dismiss) private var dismiss
@@ -563,6 +566,7 @@ struct StreamMenu: View {
                         XboxChoiceRow(id: "menu-mouseaim-aiming", title: "Mouse aim speed while aiming", options: [50, 60, 70, 80, 90, 100, 125, 150], label: { "\($0)%" }, selection: $settings.mouseAimAiming)
                         }
                         #if os(iOS)
+                        XboxToggleRow(id: "menu-external-video", title: "Game picture on external display", isOn: $externalVideo)
                         XboxToggleRow(id: "menu-touch", title: "On-screen controls", disabled: passive, isOn: $touchControls)
                         #endif
                         XboxRow(id: "menu-keyframe", title: "Request keyframe", action: { session.requestKeyframe() }) { Image(systemName: "arrow.clockwise").foregroundStyle(Xbox.secondaryText) }
@@ -603,15 +607,25 @@ struct StatusCard<Actions: View>: View {
 }
 
 #if os(iOS)
-/// MTKView host for the Metal renderer.
-struct MetalVideoView: UIViewRepresentable {
+/// The phone hosts the one MTKView until the external output is enabled and connected.
+struct MetalVideoView: UIViewControllerRepresentable {
     let renderer: MetalVideoRenderer
-    func makeUIView(context: Context) -> MTKView {
-        let v = MTKView()
-        renderer.configure(v)
-        return v
+    let externalVideo: Bool
+    let pinToTop: Bool
+
+    func makeUIViewController(context: Context) -> TurboVideoHostController {
+        TurboVideoHostController()
     }
-    func updateUIView(_ view: MTKView, context: Context) {}
+
+    func updateUIViewController(_ controller: TurboVideoHostController, context: Context) {
+        TurboExternalVideo.shared.bind(controller, renderer: renderer, enabled: externalVideo, pinToTop: pinToTop)
+        controller.setExternalAccessoryEnabled(externalVideo)
+    }
+
+    static func dismantleUIViewController(_ controller: TurboVideoHostController, coordinator: ()) {
+        TurboExternalVideo.shared.unbind(controller)
+        controller.releaseExternalAccessory()
+    }
 }
 #else
 /// MTKView host for the Metal renderer.
