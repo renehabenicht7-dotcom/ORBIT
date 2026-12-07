@@ -19,6 +19,16 @@ enum FrameGeneration: String, CaseIterable, Identifiable, Codable {
     }
 }
 
+// BEGIN FRAME DELIVERY EPOCH
+/// A frame admitted before a mode or lifecycle change must not reach the new path.
+/// Access is serialized by the owning generator's existing lock.
+struct FrameDeliveryEpoch {
+    private(set) var current: UInt64 = 0
+    mutating func invalidate() { current &+= 1 }
+    func accepts(_ value: UInt64) -> Bool { value == current }
+}
+// END FRAME DELIVERY EPOCH
+
 // BEGIN TURBO POLICY (also exercised without Apple frameworks by scripts/test-turbo-policy.sh)
 struct TurboFrameGovernor {
     enum Pressure: Equatable { case normal, elevated, critical }

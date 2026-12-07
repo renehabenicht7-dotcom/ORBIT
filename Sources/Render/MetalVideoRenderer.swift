@@ -412,8 +412,9 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
         turboDiagnostics.decoded(at: now, repeated: change?.isRepeat)
         // With frame generation on, the generator hands the frames to `submit`: the same ones, later some of
         // them, and its own in between.
-        if generating { frameGenerator.push(frame, rtp: rtp, at: now, change: change) }
-        else { submit(Arrived(frame: frame, rtp: rtp, at: now), at: now) }
+        if !generating || !frameGenerator.push(frame, rtp: rtp, at: now, change: change) {
+            submit(Arrived(frame: frame, rtp: rtp, at: now), at: now)
+        }
     }
 
     /// A frame to show, from the decoder thread or from `FrameGenerator`'s queues.
