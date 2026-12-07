@@ -3,6 +3,7 @@ import QuartzCore
 import WebRTC
 #if os(iOS)
 import UIKit
+import GameController
 #endif
 
 struct StreamTarget: Hashable, Codable, Identifiable {
@@ -38,6 +39,63 @@ final class StreamSession: ObservableObject {
     private(set) var recorder: DiagnosticsRecorder?
 
     let target: StreamTarget
+    let gameProfile: TurboGameProfile?
+    var usesGTAAuto: Bool { gameProfile != nil }
+    @Published private(set) var gtaControllerOnPhone = false
+    @Published private(set) var gtaComparisonBypass = false
+    private(set) var gtaThermalTransitionCount = 0
+    private var lastGTAThermalState: ProcessInfo.ThermalState?
+    private var streamQuality: StreamQuality { gameProfile?.streamQuality ?? settings.quality }
+    private var streamSize: (width: Int, height: Int) { gameProfile?.requestedSize ?? settings.requestedSize }
+    private var chosenUpscaler: Upscaler { gameProfile?.upscaler ?? settings.upscaler }
+    private var useAdaptiveSharpening: Bool { usesGTAAuto || settings.adaptiveSharpening }
+    private var useFrameRateProtection: Bool { usesGTAAuto || settings.protectFrameRate }
+    func setGTAComparisonBypass(_ value: Bool) {
+        guard usesGTAAuto, value != gtaComparisonBypass else { return }
+        gtaComparisonBypass = value
+        applySettings()
+    }
+
+    var gtaModeLabel: String {
+        if gtaComparisonBypass { return "Vergleich ohne Zwischenbilder" }
+        let status = renderer?.frameGenerationStatus.lowercased() ?? ""
+        if status.contains("thermal protection") { return "Hitzeschutz" }
+        if status.contains("passthrough") || status.contains("behind:") || status.contains("needs an 8-bit") { return "Originalbilder" }
+        if status.contains("fastest") { return "Turbo reduziert" }
+        if status.contains("starting") || status.contains("loading") { return "Turbo kalibriert" }
+        return "Turbo Auto"
+    }
+
+    var gtaNetworkLabel: String {
+        switch stats.path.split(separator: " ").first?.lowercased() {
+        case "relay": return "Relay"
+        case "host", "srflx", "prflx", "direct": return "Direkt"
+        default: return "Route wird erkannt"
+        }
+    }
+
+    var gtaThermalLabel: String {
+        switch ProcessInfo.processInfo.thermalState {
+        case .nominal: return "normal"
+        case .fair: return "erhöht"
+        case .serious: return "hoch"
+        case .critical: return "kritisch"
+        @unknown default: return "unbekannt"
+        }
+    }
+
+    private func sampleGTAThermalState() {
+        guard usesGTAAuto else { return }
+        let current = ProcessInfo.processInfo.thermalState
+        if let prior = lastGTAThermalState, prior != current { gtaThermalTransitionCount += 1 }
+        lastGTAThermalState = current
+    }
+
+    private var automaticReport: [String: Any] {
+        ["profile": "GTA VI TV Auto", "request": "1920x1080", "codec": "H.264 preference, fallback allowed",
+         "frameGeneration": "turbo", "upscaler": "spatial when enlarging", "controllerOnConsole": sendsNoInput]
+    }
+
     /// nil when Metal couldn't be set up; `run()` then fails the session with `rendererError`.
     let renderer: MetalVideoRenderer?
     private let rendererError: String?
@@ -69,9 +127,16 @@ final class StreamSession: ObservableObject {
     init(target: StreamTarget, auth: AuthManager) {
         self.target = target
         self.auth = auth
+        self.gameProfile = TurboGameProfile.forSession(isConsole: target.kind == .home, enabled: AppSettings.shared.gtaTVMode)
         let made = Result { try MetalVideoRenderer() }
         renderer = try? made.get()
         if case .failure(let error) = made { rendererError = error.localizedDescription } else { rendererError = nil }
+        #if os(iOS)
+        // If a pad is already paired to the phone, keep it usable. Otherwise prefer the console route.
+        self.gtaControllerOnPhone = GamepadInput.anyConnected
+        #else
+        self.gtaControllerOnPhone = true
+        #endif
         applySettings()
         renderer?.onFrameSize = { [weak self] w, h in self?.decodedSize = (w, h) }
     }
@@ -94,13 +159,13 @@ final class StreamSession: ObservableObject {
             let token = try await auth.streamToken(cloud: cloud)
             try checkActive()
             let base = auth.baseURL(cloud: cloud, token: token)
-            let size = settings.requestedSize
-            let osName = settings.osName
-            let deviceInfo = DeviceInfo.header(osName: osName, sdk: settings.sdkProfile, width: size.width, height: size.height)
-            log("Stream", "Starting \(target.kind.rawValue) session for \(target.name) on \(base), quality \(settings.quality.label) (os \(osName)), requesting \(size.width)x\(size.height)")
+            let size = streamSize
+            let osName = usesGTAAuto ? streamQuality.osName : settings.osName
+            let deviceInfo = DeviceInfo.header(osName: osName, sdk: usesGTAAuto ? .greenlight : settings.sdkProfile, width: size.width, height: size.height)
+            log("Stream", "Starting \(target.kind.rawValue) session for \(target.name) on \(base), quality \(streamQuality.label) (os \(osName)), requesting \(size.width)x\(size.height)")
             if settings.diagnosticsEnabled, recorder == nil {
                 recorder = DiagnosticsRecorder(meta: ["target": "\(target.kind.rawValue): \(target.name)", "host": URL(string: base)?.host ?? base,
-                                                      "settings": settings.experimentalSnapshot, "deviceInfo": deviceInfo])
+                                                      "settings": usesGTAAuto ? automaticReport : settings.experimentalSnapshot, "deviceInfo": deviceInfo])
                 DiagnosticsRecorder.current = recorder
             }
             var api = SessionAPI(baseURL: base, gsToken: token.gsToken, kind: cloud ? .cloud : .home, deviceInfo: deviceInfo)
@@ -130,7 +195,7 @@ final class StreamSession: ObservableObject {
                 // Redacted: the response carries the SRTP key, and the log is readable outside the app.
                 log("Stream", "configuration: \(Redact.value(cfg))")
                 let sd = cfg["serverDetails"] as? [String: Any] ?? [:]
-                if settings.consoleAddressCandidate { extra = extraCandidates(sd) }
+                if usesGTAAuto || settings.consoleAddressCandidate { extra = extraCandidates(sd) }
                 stun = ICEHelper.stunServers(sd)
                 if !stun.isEmpty {
                     log("ICE", "STUN servers from serverDetails: \(stun)")
@@ -141,10 +206,10 @@ final class StreamSession: ObservableObject {
             try checkActive()
 
             phase = .connecting("Negotiating WebRTC…")
-            let rtc = try WebRTCClient(options: .init(codec: settings.codecPreference, onlyPreferredCodec: settings.codecOnlyPreferred,
-                                                  maxVideoBitrateKbps: settings.maxVideoBitrateKbps, offerRTX: settings.offerRTX,
-                                                  lowLatencyPlayout: settings.lowLatencyPlayout, fastAudioCatchUp: settings.fastAudioCatchUp,
-                                                  frameTimingFeedback: settings.frameTimingFeedback, stunServers: stun))
+            let rtc = try WebRTCClient(options: .init(codec: gameProfile?.codec ?? settings.codecPreference, onlyPreferredCodec: !usesGTAAuto && settings.codecOnlyPreferred,
+                                                  maxVideoBitrateKbps: usesGTAAuto ? 0 : settings.maxVideoBitrateKbps, offerRTX: !usesGTAAuto && settings.offerRTX,
+                                                  lowLatencyPlayout: !usesGTAAuto && settings.lowLatencyPlayout, fastAudioCatchUp: !usesGTAAuto && settings.fastAudioCatchUp,
+                                                  frameTimingFeedback: !usesGTAAuto && settings.frameTimingFeedback, stunServers: stun))
             self.rtc = rtc
             if rtc.options.offerRTX || rtc.options.lowLatencyPlayout || rtc.options.fastAudioCatchUp || rtc.options.frameTimingFeedback {
                 log("Stream", "experimental transport: RTX \(rtc.options.offerRTX), low-latency playout \(rtc.options.lowLatencyPlayout), fast audio catch-up \(rtc.options.fastAudioCatchUp), frame timing feedback \(rtc.options.frameTimingFeedback)")
@@ -303,8 +368,8 @@ final class StreamSession: ObservableObject {
             }
         }
 
-        rtc.message.requestedSize = settings.requestedSize
-        let home = target.kind == .home, alias = settings.quality.resolutionAlias
+        rtc.message.requestedSize = streamSize
+        let home = target.kind == .home, alias = streamQuality.resolutionAlias
         let registerPad = !sendsNoInput
         rtc.message.onHandshake = { [weak rtc, weak self] in
             guard let rtc else { return }
@@ -325,7 +390,7 @@ final class StreamSession: ObservableObject {
         rtc.input.onServerVideoSize = { [weak self] w, h in
             Task { @MainActor in
                 self?.serverVideoSize = (w, h)
-                let req = AppSettings.shared.requestedSize
+                let req = self?.streamSize ?? AppSettings.shared.requestedSize
                 log("Stream", "server reports video \(w)x\(h); we requested \(req.width)x\(req.height)")
             }
         }
@@ -340,7 +405,13 @@ final class StreamSession: ObservableObject {
     // MARK: Input
     /// The controller is paired to the console itself (Remote Play only): the app is just the screen, registers
     /// no gamepad and sends the game no input.
-    var sendsNoInput: Bool { target.kind == .home && settings.controllerOnConsole }
+    var sendsNoInput: Bool { target.kind == .home && (usesGTAAuto ? !gtaControllerOnPhone : settings.controllerOnConsole) }
+
+    func setGTAControllerOnPhone(_ value: Bool) {
+        guard usesGTAAuto, value != gtaControllerOnPhone else { return }
+        gtaControllerOnPhone = value
+        applyInputMode()
+    }
 
     private func startInputLoop(padZeroRegistered: Bool) {
         guard !stopped, inputTimer == nil, let rtc else { return }
@@ -363,8 +434,8 @@ final class StreamSession: ObservableObject {
     /// message as at the handshake). Cloud picks its profile when the session starts, so it applies next time.
     func applyQuality() {
         guard target.kind == .home else { return }
-        let alias = settings.quality.resolutionAlias
-        log("Stream", "quality changed to \(settings.quality.label); requesting \(alias)")
+        let alias = streamQuality.resolutionAlias
+        log("Stream", "quality changed to \(streamQuality.label); requesting \(alias)")
         recorder?.event("resolution.userRequested", ["alias": alias])
         belowTargetSeconds = 0
         holdAttempts = 0
@@ -377,8 +448,8 @@ final class StreamSession: ObservableObject {
     func applyInputMode() {
         let passive = sendsNoInput
         if passive { releaseKeyboardAndMouse() }
-        keyboard.mkbMode = !passive && settings.mouseKeyboard
-        mouse.mode = passive ? .off : settings.mouseKeyboard ? .native : settings.mouseAim ? .stick : .off
+        keyboard.mkbMode = !usesGTAAuto && !passive && settings.mouseKeyboard
+        mouse.mode = (passive || usesGTAAuto) ? .off : settings.mouseKeyboard ? .native : settings.mouseAim ? .stick : .off
         keyboard.aimLayout = mouse.mode == .stick
         if let pump = inputPump { rtc?.queue.async { pump.passive = passive } }
         log("Input", "controller on console \(passive), mouse mode \(mouse.mode) (mouse and keyboard \(settings.mouseKeyboard), mouse aim \(settings.mouseAim), keyboard as gamepad \(settings.keyboardAsGamepad))")
@@ -424,6 +495,7 @@ final class StreamSession: ObservableObject {
                     rec.recordStats(report)
                     self.diagnosticsLines = rec.liveLines
                 }
+                self.sampleGTAThermalState()
                 self.holdResolution()
                 var s = self.statsSampler.sample(report)
                 self.nominalFPS = StreamPace.nominalFPS(sample: s.fps, previous: self.nominalFPS)
@@ -476,7 +548,7 @@ final class StreamSession: ObservableObject {
     /// Sets the renderer's sharpening and debanding multipliers from how compressed the stream is. Returns the
     /// line for the stats overlay while the sharpening is held below the setting.
     private func adaptSharpening(_ s: StreamStats) -> String? {
-        guard let renderer, settings.adaptiveSharpening else { return nil }
+        guard let renderer, useAdaptiveSharpening else { return nil }
         let before = sharpen.applied
         sharpen.update(.init(avgQp: s.avgQp, codec: s.codec, fps: s.fps))
         renderer.sharpenScale = sharpen.sharpenScale
@@ -492,11 +564,11 @@ final class StreamSession: ObservableObject {
     /// Sets the renderer's upscaler ceiling from the device's heat and GPU load. Returns the line for the stats
     /// overlay while the chosen upscaler is held back.
     private func protectFrameRate() -> String? {
-        guard let renderer, settings.protectFrameRate else { return nil }
+        guard let renderer, useFrameRateProtection else { return nil }
         // The ML scaler works outside the command buffer's GPU clock, so while it runs the load is the whole pass.
-        let mlRunning = settings.upscaler.capped(by: renderer.maxUpscaler) == .videoToolbox
+        let mlRunning = chosenUpscaler.capped(by: renderer.maxUpscaler) == .videoToolbox
         let d = upscalerGovernor.update(thermal: ProcessInfo.processInfo.thermalState, gpuMs: mlRunning ? renderer.recentRenderMs : renderer.recentGPUMs,
-                                        fps: nominalFPS, setting: settings.upscaler)
+                                        fps: nominalFPS, setting: chosenUpscaler)
         renderer.maxUpscaler = d.cap
         if let change = d.change {
             log("Stream", "protect frame rate: \(change)")
@@ -516,6 +588,23 @@ final class StreamSession: ObservableObject {
     }
 
     func applySettings() {
+        if let profile = gameProfile {
+            renderer?.scaling = profile.scaling
+            renderer?.spatialFill = profile.spatialFill
+            renderer?.spatialFillHUD = false
+            renderer?.upscaler = profile.upscaler
+            renderer?.frameGeneration = gtaComparisonBypass ? .off : profile.interpolation
+            renderer?.frameGenerationKeepsGPUAwake = true // Turbo only uses short bursts.
+            renderer?.frameCounter.enabled = true
+            renderer?.turboDiagnosticsEnabled = true
+            renderer?.deband = true
+            renderer?.sharpness = profile.sharpness
+            renderer?.ambient = false
+            renderer?.edr = profile.edr
+            renderer?.framePacing = false
+            renderer?.chromaUpsampling = true
+            return
+        }
         renderer?.scaling = settings.scaling
         renderer?.spatialFill = settings.spatialFill
         renderer?.spatialFillStyle = settings.spatialFillStyle
@@ -545,16 +634,16 @@ final class StreamSession: ObservableObject {
     /// The console lowers the stream resolution by itself (static screens, low bitrate). When it has stayed below
     /// the Quality setting for 5 s, ask for that tier again — at most once every 15 s. Remote Play only.
     private func holdResolution() {
-        guard settings.holdResolution, target.kind == .home, let h = decodedSize?.1, h > 0 else { return }
-        if h >= settings.quality.height { belowTargetSeconds = 0; holdAttempts = 0; return }
+        guard !usesGTAAuto, settings.holdResolution, target.kind == .home, let h = decodedSize?.1, h > 0 else { return }
+        if h >= streamQuality.height { belowTargetSeconds = 0; holdAttempts = 0; return }
         belowTargetSeconds += 1
         // A console that never reaches the tier (it can't, or the link can't carry it) isn't asked for ever.
         guard holdAttempts < Self.holdMaxAttempts, belowTargetSeconds >= 5, Date().timeIntervalSince(holdLastRequest) > 15 else { return }
         holdLastRequest = Date()
         holdAttempts += 1
-        let alias = settings.quality.resolutionAlias
-        if holdAttempts == Self.holdMaxAttempts { log("Stream", "last attempt to hold \(settings.quality.label); the console keeps going back to \(h)p") }
-        log("Stream", "stream at \(h)p, below the \(settings.quality.label) setting; requesting \(alias) again")
+        let alias = streamQuality.resolutionAlias
+        if holdAttempts == Self.holdMaxAttempts { log("Stream", "last attempt to hold \(streamQuality.label); the console keeps going back to \(h)p") }
+        log("Stream", "stream at \(h)p, below the \(streamQuality.label) setting; requesting \(alias) again")
         recorder?.event("resolution.rerequested", ["decodedHeight": h, "alias": alias])
         rtc?.queue.async { [rtc] in rtc?.control.requestResolution(alias) }
     }
