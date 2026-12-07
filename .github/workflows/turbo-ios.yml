@@ -1,0 +1,72 @@
+name: Turbo iOS (unsigned)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'turbo/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: turbo-ios-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unsigned-ipa:
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Record actual compiler and SDK
+        run: |
+          xcodebuild -version
+          sdk="$(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "iOS SDK: $sdk"
+          test "${sdk%%.*}" -ge 27
+          git rev-parse HEAD
+
+      - name: Test adaptive policy
+        run: bash scripts/test-turbo-policy.sh
+
+      - name: Build unsigned iPhone app
+        run: scripts/make-ipa.sh "$RUNNER_TEMP/turbo-ipa"
+
+      - name: Verify and name Turbo artifact
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/turbo-ipa"
+          shopt -s nullglob
+          ipas=(iGreenLight-*-unsigned.ipa)
+          test "${#ipas[@]}" -eq 1
+          ipa="iGreenLight-Turbo-${ipas[0]#iGreenLight-}"
+          mv "${ipas[0]}" "$ipa"
+          python3 - "$ipa" <<'PY'
+          import plistlib
+          import sys
+          import zipfile
+
+          with zipfile.ZipFile(sys.argv[1]) as archive:
+              root = "Payload/iGreenLight.app/"
+              info = plistlib.loads(archive.read(root + "Info.plist"))
+              assert info["CFBundleIdentifier"] == "app.igreenlight.turbo", info["CFBundleIdentifier"]
+              assert root + info["CFBundleExecutable"] in archive.namelist()
+              assert root + "embedded.mobileprovision" not in archive.namelist()
+              assert not any(name.startswith(root + "_CodeSignature/") for name in archive.namelist())
+              assert archive.testzip() is None
+              print("Verified unsigned Turbo payload:", info["CFBundleShortVersionString"])
+          PY
+          shasum -a 256 "$ipa" | tee SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: iGreenLight-Turbo-unsigned
+          path: |
+            ${{ runner.temp }}/turbo-ipa/*.ipa
+            ${{ runner.temp }}/turbo-ipa/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7
