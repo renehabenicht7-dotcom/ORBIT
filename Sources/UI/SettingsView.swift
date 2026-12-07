@@ -20,25 +20,46 @@ struct SettingsView: View {
     #endif
 
     var body: some View {
-        if showLog {
-            LogView { showLog = false }
-        } else if showLicenses {
-            LicensesView { showLicenses = false }
-        } else if settings.gtaTVMode && !showExpert {
-            gtaSettings
-        } else {
-            list
+        Group {
+            if showLog {
+                LogView { showLog = false }
+            } else if showLicenses {
+                LicensesView { showLicenses = false }
+            } else if usesSimpleSettings {
+                gtaSettings
+            } else {
+                list
+            }
         }
+        #if os(iOS)
+        .onDisappear { showExpert = false }
+        #endif
+    }
+
+    private var usesSimpleSettings: Bool {
+        #if os(iOS)
+        !showExpert
+        #else
+        settings.gtaTVMode && !showExpert
+        #endif
     }
 
     private var gtaSettings: some View {
         PadScrollView {
             VStack(alignment: .leading, spacing: 10) {
+                #if os(iOS)
+                PageHeader(title: "Einstellungen") { EmptyView() }
+                Text(settings.gtaTVMode ? "GTA-TV-Modus aktiv" : "Standardprofil aktiv")
+                    .font(.headline)
+                Text("USB-C / HDMI oder AirPlay wählst du im Spiel unter „TV-Ausgabe“. Bild, Verbindung und Controller-Einstellungen bleiben hier unverändert.")
+                    .foregroundStyle(Xbox.secondaryText)
+                #else
                 PageHeader(title: "GTA VI TV Mode") { EmptyView() }
                 Text("Bild, Zwischenbilder und TV-Ausgabe werden automatisch angepasst.")
                     .foregroundStyle(Xbox.secondaryText)
                 XboxToggleRow(id: "toggle-gta-auto", title: "GTA VI TV Mode", detail: "Aus stellt die gewohnte Ansicht wieder her. Deine bisherigen Einstellungen bleiben erhalten.", isOn: $settings.gtaTVMode)
-                XboxRow(id: "gta-expert", title: "Diagnose & Experten", action: { showExpert = true }) {
+                #endif
+                XboxRow(id: "gta-expert", title: "Erweiterte Einstellungen", detail: "Nur öffnen, wenn du Bild oder Verbindung gezielt ändern willst.", action: { showExpert = true }) {
                     Image(systemName: "chevron.right").foregroundStyle(Xbox.secondaryText)
                 }
             }
@@ -50,6 +71,11 @@ struct SettingsView: View {
         PadScrollView {
             VStack(alignment: .leading, spacing: 6) {
                 PageHeader(title: "Settings") { EmptyView() }
+                #if os(iOS)
+                XboxRow(id: "expert-back", title: "Zurück zur einfachen Ansicht", action: { showExpert = false }) {
+                    Image(systemName: "chevron.left").foregroundStyle(Xbox.secondaryText)
+                }
+                #endif
 
                 XboxSection(title: "Account") {
                     XboxRow(id: "set-account", title: auth.gamertag ?? "Signed in", detail: "Refresh the Xbox tokens", action: { Task { await auth.refreshAll() } }) {
@@ -219,11 +245,13 @@ struct SettingsView: View {
 
                 XboxSection(title: "Turbo & frame generation") {
                     XboxToggleRow(id: "set-gta-auto", title: "GTA VI TV Mode", detail: "Die Automatik verwendet für Remote Play eigene Regeln und lässt deine Experteneinstellungen unverändert.", isOn: $settings.gtaTVMode)
+                    #if os(macOS)
                     if settings.gtaTVMode {
                         XboxRow(id: "expert-back", title: "Zurück zur einfachen Ansicht", action: { showExpert = false }) {
                             Image(systemName: "chevron.left").foregroundStyle(Xbox.secondaryText)
                         }
                     }
+                    #endif
                     XboxChoiceRow(id: "set-framegen", title: "Performance profile",
                                   detail: "Turbo adjusts interpolation to frame timing, workload, and heat. Latency leaves interpolation off; Balanced and Quality use the original fixed profiles. Requires an 8-bit stream and supported VideoToolbox hardware on iOS or macOS 26+. Generated pictures smooth motion but do not increase the game's own frame rate.",
                                   options: FrameGeneration.allCases, label: \.label, selection: $settings.frameGeneration)
