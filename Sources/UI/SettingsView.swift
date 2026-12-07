@@ -3,6 +3,34 @@ import SwiftUI
 import ServiceManagement
 #endif
 
+#if os(iOS)
+/// The GTA controls live on the console screen and in the stream. This screen is account-only.
+struct SettingsView: View {
+    @EnvironmentObject var auth: AuthManager
+    @State private var showLicenses = false
+
+    var body: some View {
+        if showLicenses {
+            LicensesView { showLicenses = false }
+        } else {
+            PadScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    PageHeader(title: "Konto") { EmptyView() }
+                    Label(auth.gamertag ?? "Angemeldet", systemImage: "person.crop.circle")
+                        .font(.headline)
+                    XboxRow(id: "account-licenses", title: "Open-Source-Lizenzen", action: { showLicenses = true }) {
+                        Image(systemName: "chevron.right").foregroundStyle(Xbox.secondaryText)
+                    }
+                    XboxRow(id: "account-signout", title: "Abmelden", action: { auth.signOut() }) {
+                        Image(systemName: "rectangle.portrait.and.arrow.right").foregroundStyle(Xbox.secondaryText)
+                    }
+                }
+                .padding(24)
+            }
+        }
+    }
+}
+#else
 /// Settings as a console-style list: every row can be reached with the controller; A toggles or steps a value,
 /// left / right step it either way.
 struct SettingsView: View {
@@ -10,7 +38,7 @@ struct SettingsView: View {
     @EnvironmentObject var auth: AuthManager
     @State private var showExpert = false
     #if os(iOS)
-    @AppStorage("turbo.videoOutput") private var videoOutput: StreamVideoOutput = .automatic
+    @AppStorage("turbo.videoOutput") private var videoOutput: StreamVideoOutput = .phone
     #endif
     @State private var showLog = false
     @State private var showLicenses = false
@@ -441,6 +469,8 @@ struct SettingsView: View {
                       label: { $0.isEmpty ? "Default (\(token?.defaultRegion?.name ?? "-"))" : $0 }, selection: selection)
     }
 }
+
+#endif
 
 /// Settings → About → Open-source licences: the texts in the bundle's `Licenses` folder.
 struct LicensesView: View {

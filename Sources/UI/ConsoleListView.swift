@@ -6,6 +6,14 @@ struct ConsoleListView: View {
     @EnvironmentObject var settings: AppSettings
     @Environment(\.startStream) private var startStream
 
+    private var playButtonLabel: String {
+        #if os(iOS)
+        "Spielen"
+        #else
+        settings.gtaTVMode ? "Verbinden & spielen" : "Remote Play starten"
+        #endif
+    }
+
     var body: some View {
         PadScrollView {
             VStack(alignment: .leading, spacing: 18) {
@@ -25,10 +33,15 @@ struct ConsoleListView: View {
                 } else {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 270), spacing: 18, alignment: .top)], spacing: 18) {
                         ForEach(library.consoles) { c in
-                            ConsoleCard(console: c, playLabel: settings.gtaTVMode ? "Verbinden & spielen" : "Remote Play starten") { startStream(StreamTarget(kind: .home, id: c.id, name: c.name)) }
+                            ConsoleCard(console: c, playLabel: playButtonLabel) { startStream(StreamTarget(kind: .home, id: c.id, name: c.name)) }
                         }
                     }
                 }
+                #if os(iOS)
+                if !library.consoles.isEmpty, library.consolesError == nil {
+                    SimpleGTAControls()
+                }
+                #endif
             }
             .padding(24)
         }

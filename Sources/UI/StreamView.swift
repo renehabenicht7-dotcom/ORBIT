@@ -12,22 +12,78 @@ import UIKit
 
 /// An output preference, not the system's current AirPlay or HDMI connection state.
 enum StreamVideoOutput: String, CaseIterable {
-    case automatic, hdmi, airPlay
+    case phone = "automatic", hdmi, airPlay
 
     var label: String {
         switch self {
-        case .automatic: "Standard"
-        case .hdmi: "USB-C / HDMI"
-        case .airPlay: "AirPlay-Spiegelung"
+        case .phone: "iPhone"
+        case .hdmi: "HDMI"
+        case .airPlay: "AirPlay"
         }
     }
 
-    func usesExternalScene(usesGTAAuto: Bool, legacyHDMI: Bool, isTerminal: Bool) -> Bool {
-        guard !isTerminal else { return false }
+    func usesExternalScene(isTerminal: Bool) -> Bool {
+        self == .hdmi && !isTerminal
+    }
+
+    var detail: String {
         switch self {
-        case .automatic: return usesGTAAuto || legacyHDMI
-        case .hdmi: return true
-        case .airPlay: return false
+        case .phone: "Das Bild bleibt auf dem iPhone."
+        case .hdmi: "Schließe deinen Fernseher per USB-C-HDMI-Adapter an."
+        case .airPlay: "Empfänger am Fernseher öffnen. Dann am iPhone im Kontrollzentrum „Bildschirmsynchronisierung“ wählen."
+        }
+    }
+}
+
+struct SimpleGTAControls: View {
+    var inStreamMenu = false
+    var includeGTA = true
+    @AppStorage("turbo.videoOutput") private var output: StreamVideoOutput = .phone
+    @AppStorage(GTAPlayStyle.key) private var style: GTAPlayStyle = .direct
+    @AppStorage(GTAControllerRoute.key) private var controller: GTAControllerRoute = .automatic
+
+    var body: some View {
+        if inStreamMenu {
+            XboxChoiceRow(id: "menu-external-video", title: "Bildausgabe",
+                          detail: output == .airPlay ? output.detail : nil,
+                          options: StreamVideoOutput.allCases, label: \.label, selection: $output)
+            if includeGTA {
+                XboxChoiceRow(id: "menu-play-style", title: "Spielgefühl", detail: style.detail,
+                              options: GTAPlayStyle.allCases, label: \.label, selection: $style)
+                XboxChoiceRow(id: "menu-controller", title: "Controller gekoppelt an",
+                              options: GTAControllerRoute.allCases, label: \.label, selection: $controller)
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 15) {
+                Label("Spielstart", systemImage: "gamecontroller")
+                    .font(.headline)
+                option("Bildausgabe", detail: output.detail, options: StreamVideoOutput.allCases, selection: $output, label: \.label)
+                Divider()
+                option("Spielgefühl", detail: style.detail, options: GTAPlayStyle.allCases, selection: $style, label: \.label)
+                Divider()
+                option("Controller gekoppelt an", detail: controller == .automatic
+                       ? "Ein Controller am iPhone hat Vorrang. Sonst spielst du direkt an der Xbox."
+                       : nil, options: GTAControllerRoute.allCases, selection: $controller, label: \.label)
+            }
+            .padding(16)
+            .frame(maxWidth: 520, alignment: .leading)
+            .background(Xbox.surface, in: RoundedRectangle(cornerRadius: 16))
+        }
+    }
+
+    private func option<Value: Hashable>(_ title: String, detail: String?, options: [Value],
+                                         selection: Binding<Value>, label: @escaping (Value) -> String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(.subheadline.weight(.semibold))
+            Picker(title, selection: selection) {
+                ForEach(options, id: \.self) { value in Text(label(value)).tag(value) }
+            }
+            .pickerStyle(.segmented)
+            .accessibilityLabel(title)
+            if let detail {
+                Text(detail).font(.caption).foregroundStyle(Xbox.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 }
@@ -80,8 +136,9 @@ struct StreamView: View {
     @StateObject private var autoHide = ControlsAutoHide()
     #endif
     #if os(iOS)
-    @AppStorage(TurboExternalVideo.settingKey) private var externalVideo = false
-    @AppStorage("turbo.videoOutput") private var videoOutput: StreamVideoOutput = .automatic
+    @AppStorage("turbo.videoOutput") private var videoOutput: StreamVideoOutput = .phone
+    @AppStorage(GTAPlayStyle.key) private var playStyle: GTAPlayStyle = .direct
+    @AppStorage(GTAControllerRoute.key) private var controllerRoute: GTAControllerRoute = .automatic
     /// On-screen gamepad: on while no controller is connected (if the setting allows), or toggled from the controls.
     @State private var touchControls = AppSettings.shared.touchControls && !GamepadInput.anyConnected
     @State private var controllerConnected = GamepadInput.anyConnected
@@ -109,9 +166,7 @@ struct StreamView: View {
                     MetalVideoView(renderer: renderer, onClick: { session.mouse.capture() })
                     #else
                     MetalVideoView(renderer: renderer,
-                                   externalVideo: videoOutput.usesExternalScene(usesGTAAuto: session.usesGTAAuto,
-                                                                               legacyHDMI: externalVideo,
-                                                                               isTerminal: session.phase.isTerminal),
+                                   externalVideo: videoOutput.usesExternalScene(isTerminal: session.phase.isTerminal),
                                    pinToTop: !wide && touchControls && !passive)
                     #endif
                 }
@@ -126,6 +181,7 @@ struct StreamView: View {
             #else
             floatingControls
             #endif
+            #if os(macOS)
             if session.usesGTAAuto, session.phase == .streaming {
                 gtaStatus
             } else {
@@ -133,6 +189,7 @@ struct StreamView: View {
                 if settings.frameCounter, session.phase == .streaming { frameCounterOverlay }
                 if settings.diagnosticsEnabled, settings.diagnosticsOverlay, session.phase == .streaming, !session.diagnosticsLines.isEmpty { diagnosticsOverlay }
             }
+            #endif
             if menuOpen { streamMenu }
             if let d = session.dialog { dialogCard(d) }
         }
@@ -157,6 +214,12 @@ struct StreamView: View {
             .onChange(of: session.phase) { syncInputOwner() }
             .onChange(of: menuOpen) { syncInputOwner() }
             .onChange(of: session.dialog?.id) { syncInputOwner() }
+            #if os(iOS)
+            .onChange(of: playStyle) { session.setGTAComparisonBypass(playStyle.bypass) }
+            .onChange(of: controllerRoute) {
+                refreshControllerRoute()
+            }
+            #endif
     }
 
     private func settingsBehaviour(_ view: some View) -> some View {
@@ -219,19 +282,31 @@ struct StreamView: View {
             .background(SceneOrientationReader { cameraOnRight = $0 == .landscapeLeft })
             .onReceive(NotificationCenter.default.publisher(for: .GCControllerDidConnect)) { _ in
                 controllerConnected = true
+                refreshControllerRoute()
                 touchControls = false
             }
             .onReceive(NotificationCenter.default.publisher(for: .GCControllerDidDisconnect)) { _ in
                 controllerConnected = GamepadInput.anyConnected
-                touchControls = settings.touchControls && !controllerConnected
+                if session.usesGTAAuto { refreshControllerRoute() }
+                else { touchControls = settings.touchControls && !controllerConnected }
             }
+    }
+
+    private func refreshControllerRoute() {
+        guard session.usesGTAAuto else { return }
+        let onPhone = controllerRoute.usesPhone(phoneHasController: GamepadInput.anyConnected)
+        session.setGTAControllerOnPhone(onPhone)
+        touchControls = onPhone && !GamepadInput.anyConnected
     }
 
     private func screenBehaviour(_ view: some View) -> some View {
         view
             .statusBarHidden(true)
             .persistentSystemOverlays(.hidden)
-            .onAppear { StreamScreen.enter() }
+            .onAppear {
+                StreamScreen.enter()
+                refreshControllerRoute()
+            }
             // Ended or failed: the card may rotate, and the screen may dim and lock again.
             .onChange(of: session.phase.isTerminal) { _, over in if over { StreamScreen.leave() } }
             .onDisappear { StreamScreen.leave() }
@@ -252,7 +327,7 @@ struct StreamView: View {
 
     private var streamMenu: StreamMenu {
         #if os(iOS)
-        StreamMenu(session: session, isOpen: $menuOpen, showStats: $showStats, gtaReport: gtaDiagnosticReport, touchControls: $touchControls)
+        StreamMenu(session: session, isOpen: $menuOpen, showStats: $showStats, gtaReport: "")
         #else
         StreamMenu(session: session, isOpen: $menuOpen, showStats: $showStats, gtaReport: gtaDiagnosticReport)
         #endif
@@ -572,7 +647,9 @@ struct StreamControls: View {
         if !passive {
             Button("Xbox-Menü", systemImage: "xbox.logo") { session.sendGuideButton() }.help("Xbox-Taste drücken")
         }
+        #if os(macOS)
         Button("Statistik", systemImage: "chart.bar") { showStats.toggle() }.help("Statistik ein- oder ausblenden")
+        #endif
         Button("Menü", systemImage: "slider.horizontal.3") { menuOpen.toggle() }.help("Stream-Optionen")
         if !closeFirst { disconnect }
     }
@@ -585,15 +662,13 @@ struct StreamMenu: View {
     @Binding var isOpen: Bool
     @Binding var showStats: Bool
     let gtaReport: String
+    #if os(macOS)
     @State private var gtaDiagnosticsOpen = false
-    #if os(iOS)
-    @State private var advancedControls = false
-    @Binding var touchControls: Bool
-    @AppStorage("turbo.videoOutput") private var videoOutput: StreamVideoOutput = .automatic
     #endif
     @EnvironmentObject var settings: AppSettings
     @Environment(\.dismiss) private var dismiss
     private var passive: Bool { session.sendsNoInput }
+    #if os(macOS)
     @State private var captureLabel = "Testbild speichern"
 
     /// Saves the next decoded frame for the Spatial Fill harness; the row says where it went.
@@ -653,11 +728,10 @@ struct StreamMenu: View {
         XboxChoiceRow(id: "menu-mouseaim-vertical", title: "Vertikale Mausgeschwindigkeit", options: [50, 75, 100, 125, 150, 175, 200], label: { "\($0)%" }, selection: $settings.mouseAimVertical)
         XboxChoiceRow(id: "menu-mouseaim-aiming", title: "Mausgeschwindigkeit beim Zielen", options: [50, 60, 70, 80, 90, 100, 125, 150], label: { "\($0)%" }, selection: $settings.mouseAimAiming)
         }
-        #if os(iOS)
-        XboxToggleRow(id: "menu-touch", title: "Touch-Steuerung", disabled: passive, isOn: $touchControls)
-        #endif
         XboxRow(id: "menu-keyframe", title: "Neues Vollbild anfordern", action: { session.requestKeyframe() }) { Image(systemName: "arrow.clockwise").foregroundStyle(Xbox.secondaryText) }
     }
+
+    #endif
 
     var body: some View {
         ZStack(alignment: .trailing) {
@@ -677,21 +751,11 @@ struct StreamMenu: View {
                     VStack(spacing: 6) {
                         XboxRow(id: "menu-resume", title: "Weiterspielen", action: { isOpen = false }) { Image(systemName: "play.fill").foregroundStyle(Xbox.brightGreen) }
                         #if os(iOS)
-                        XboxChoiceRow(id: "menu-external-video", title: "TV-Ausgabe",
-                                      options: StreamVideoOutput.allCases, label: \.label, selection: $videoOutput)
-                        if videoOutput == .airPlay {
-                            Text("AirPlay-Empfänger am Fire TV öffnen. Dann am iPhone unter „Bildschirmsynchronisierung“ auswählen. HDMI-Kabel ggf. trennen.")
-                                .font(.caption)
-                                .foregroundStyle(Xbox.secondaryText)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        #endif
+                        SimpleGTAControls(inStreamMenu: true, includeGTA: session.usesGTAAuto)
+                        #else
                         if session.usesGTAAuto {
                             XboxRow(id: "gta-controller-route", title: passive ? "Controller über App nutzen" : "Controller an Xbox nutzen", action: {
                                 session.setGTAControllerOnPhone(passive)
-                                #if os(iOS)
-                                touchControls = passive && !GamepadInput.anyConnected
-                                #endif
                             }) { Image(systemName: "gamecontroller").foregroundStyle(Xbox.secondaryText) }
                             XboxRow(id: "gta-diagnostics", title: gtaDiagnosticsOpen ? "Diagnose ausblenden" : "Diagnose & Vergleich", action: { gtaDiagnosticsOpen.toggle() }) {
                                 Image(systemName: "waveform.path").foregroundStyle(Xbox.secondaryText)
@@ -706,15 +770,9 @@ struct StreamMenu: View {
                                               isOn: Binding(get: { session.gtaComparisonBypass }, set: { session.setGTAComparisonBypass($0) }))
                             }
                         } else {
-                            #if os(iOS)
-                            XboxRow(id: "menu-advanced", title: advancedControls ? "Weitere Optionen ausblenden" : "Weitere Optionen", action: { advancedControls.toggle() }) {
-                                Image(systemName: advancedControls ? "chevron.up" : "chevron.down").foregroundStyle(Xbox.secondaryText)
-                            }
-                            if advancedControls { manualOptions }
-                            #else
                             manualOptions
-                            #endif
                         }
+                        #endif
                         XboxRow(id: "menu-disconnect", title: "Verbindung trennen", action: { session.stop(); dismiss() }) { Image(systemName: "xmark.circle").foregroundStyle(Color(red: 1, green: 0.45, blue: 0.42)) }
                     }
                     .padding(.horizontal, 14).padding(.vertical, 8)
