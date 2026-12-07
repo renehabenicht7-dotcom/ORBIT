@@ -2,9 +2,6 @@ name: Turbo iOS (unsigned)
 
 on:
   workflow_dispatch:
-  push:
-    branches: ["dev/r02-stability"]
-    paths: [".github/workflows/turbo-ios.yml"]
 
 permissions:
   contents: read
@@ -15,7 +12,8 @@ concurrency:
 
 jobs:
   unsigned-ipa:
-    runs-on: macos-26-intel
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: xcode-27
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -27,7 +25,7 @@ jobs:
           xcodebuild -version
           sdk="$(xcrun --sdk iphoneos --show-sdk-version)"
           echo "iOS SDK: $sdk"
-          test "${sdk%%.*}" -ge 26
+          test "${sdk%%.*}" -ge 27
           git rev-parse HEAD
 
       - name: Test adaptive policy
