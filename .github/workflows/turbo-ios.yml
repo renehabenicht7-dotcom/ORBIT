@@ -48,6 +48,7 @@ jobs:
           mv "${ipas[0]}" "$ipa"
           python3 - "$ipa" <<'PY'
           import plistlib
+          import struct
           import sys
           import zipfile
 
@@ -55,7 +56,37 @@ jobs:
               root = "Payload/iGreenLight.app/"
               info = plistlib.loads(archive.read(root + "Info.plist"))
               assert info["CFBundleIdentifier"] == "app.igreenlight.turbo", info["CFBundleIdentifier"]
-              assert root + info["CFBundleExecutable"] in archive.namelist()
+              assert info["MinimumOSVersion"] == "18.0", info["MinimumOSVersion"]
+              executable = root + info["CFBundleExecutable"]
+              paths = archive.namelist()
+              assert executable in paths
+              frameworks = [path for path in paths if path.startswith(root + "Frameworks/")
+                            and len(path.removeprefix(root).split("/")) == 3
+                            and path.split("/")[-2] == path.split("/")[-1] + ".framework"]
+              assert any(path.endswith("/WebRTC.framework/WebRTC") for path in frameworks)
+              for path in [executable, *frameworks]:
+                  binary = archive.read(path)
+                  if binary[:4] == bytes.fromhex("cafebabe"):
+                      slices, cpu, _, offset, size, _ = struct.unpack_from(">6I", binary, 4)
+                      assert slices == 1 and cpu == 0x0100000C and offset + size <= len(binary), path
+                      binary = binary[offset:offset + size]
+                  magic, cpu, _, _, count, command_bytes, _, _ = struct.unpack_from("<8I", binary)
+                  assert magic == 0xFEEDFACF and cpu == 0x0100000C, path
+                  pos, device = 32, False
+                  for _ in range(count):
+                      command, size = struct.unpack_from("<2I", binary, pos)
+                      assert 8 <= size and pos + size <= 32 + command_bytes <= len(binary), path
+                      if command == 0x32:
+                          platform, minimum, _ = struct.unpack_from("<3I", binary, pos + 8)
+                          assert size >= 24 and platform == 2, path
+                          if path == executable:
+                              assert minimum == 18 << 16, path
+                          device = True
+                      elif command == 0x25 and path != executable:
+                          # Older iOS frameworks may use LC_VERSION_MIN_IPHONEOS.
+                          device = True
+                      pos += size
+                  assert device and pos == 32 + command_bytes, path
               assert root + "embedded.mobileprovision" not in archive.namelist()
               assert not any(name.startswith(root + "_CodeSignature/") for name in archive.namelist())
               assert archive.testzip() is None

@@ -14,9 +14,8 @@ permissions:
 
 jobs:
   build-and-test:
-    if: github.ref != 'refs/heads/dev/r02-stability'
     name: Build and test
-    runs-on: macos-26
+    runs-on: ${{ github.ref == 'refs/heads/dev/r02-stability' && 'macos-26-intel' || 'macos-26' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -29,7 +28,7 @@ jobs:
           set -o pipefail
           # The full log is long; show compiler errors and the result.
           xcodebuild test -project iGreenLight.xcodeproj -scheme iGreenLight \
-            -derivedDataPath build -destination 'platform=macOS,arch=arm64' 2>&1 \
+            -derivedDataPath build -destination 'platform=macOS' 2>&1 \
             | grep -E "\.swift:[0-9]+:[0-9]+: error:|Test run with|✘|\*\* TEST"
 
       - name: Build (iOS Simulator)
