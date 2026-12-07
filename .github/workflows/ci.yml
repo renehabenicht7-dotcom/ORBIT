@@ -23,6 +23,13 @@ jobs:
       - name: Xcode version
         run: xcodebuild -version
 
+      - name: Ensure Metal compiler is usable
+        run: |
+          if ! xcrun metal --version; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          xcrun metal --version
+
       - name: Test (Mac)
         run: |
           xcodebuild test -project iGreenLight.xcodeproj -scheme iGreenLight \
@@ -37,6 +44,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+
+      - name: Ensure Metal compiler is usable
+        run: |
+          if ! xcrun metal --version; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          xcrun metal --version
 
       - name: Build (iOS Simulator)
         run: |
@@ -66,6 +80,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+
+      - name: Ensure Metal compiler is usable
+        run: |
+          if ! xcrun metal --version; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          xcrun metal --version
 
       - name: Verify the iOS SDK and run focused Swift checks
         run: |
