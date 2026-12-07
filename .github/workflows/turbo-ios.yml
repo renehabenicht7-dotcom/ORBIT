@@ -1,5 +1,5 @@
 name: Turbo iOS (unsigned)
-run-name: R02 iPhone Simple GTA controls SDK 26
+run-name: R02 iPhone warnings and connection help SDK 26
 
 on:
   workflow_dispatch:
@@ -22,7 +22,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           # Build the verified R02 source without including CI-only trigger changes.
-          ref: ab9da70ed3d66875314506c1c316ccdad767c283
+          ref: 96f522619af5f82876688b710eab9da7aa2c2921
           persist-credentials: false
 
       - name: Record actual compiler and SDK
@@ -36,7 +36,7 @@ jobs:
           echo "iOS SDK: $sdk"
           test "${sdk%%.*}" -eq 26
           swift --version
-          test "$(git rev-parse HEAD)" = ab9da70ed3d66875314506c1c316ccdad767c283
+          test "$(git rev-parse HEAD)" = 96f522619af5f82876688b710eab9da7aa2c2921
           mkdir -p "$RUNNER_TEMP/turbo-ipa"
           {
             git rev-parse HEAD
@@ -112,7 +112,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: iGreenLight-Turbo-SDK26-GTA-simple-unsigned
+          name: iGreenLight-Turbo-SDK26-Warnungen-unsigned
           path: |
             ${{ runner.temp }}/turbo-ipa/*.ipa
             ${{ runner.temp }}/turbo-ipa/SHA256SUMS.txt
