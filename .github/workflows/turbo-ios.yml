@@ -2,9 +2,6 @@ name: Turbo iOS (unsigned)
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - 'turbo/**'
 
 permissions:
   contents: read
@@ -15,6 +12,7 @@ concurrency:
 
 jobs:
   unsigned-ipa:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: xcode-27
     timeout-minutes: 30
     steps:
@@ -31,7 +29,10 @@ jobs:
           git rev-parse HEAD
 
       - name: Test adaptive policy
-        run: bash scripts/test-turbo-policy.sh
+        run: |
+          bash scripts/test-turbo-policy.sh
+          bash scripts/test-gta-session-policy.sh
+          bash scripts/test-turbo-telemetry.sh
 
       - name: Build unsigned iPhone app
         run: scripts/make-ipa.sh "$RUNNER_TEMP/turbo-ipa"
