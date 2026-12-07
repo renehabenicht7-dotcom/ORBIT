@@ -13,61 +13,6 @@ struct StreamTarget: Hashable, Codable, Identifiable {
     let name: String
 }
 
-#if os(iOS)
-enum GTAPlayStyle: String, CaseIterable {
-    case direct, smooth
-    static let key = "turbo.playStyle"
-    var label: String { self == .direct ? "Direkt" : "Flüssiger" }
-    var bypass: Bool { self == .direct }
-    var detail: String {
-        self == .direct ? "Ohne Zwischenbilder. Gut für eine direkte Steuerung."
-                        : "Die App ergänzt Zwischenbilder, wenn das iPhone sie rechtzeitig berechnen kann."
-    }
-    static func saved(in defaults: UserDefaults = .standard) -> Self {
-        defaults.string(forKey: key).flatMap(Self.init(rawValue:)) ?? .direct
-    }
-}
-
-enum GTAControllerRoute: String, CaseIterable {
-    case automatic, xbox, iphone
-    static let key = "turbo.controllerRoute"
-    var label: String {
-        switch self { case .automatic: "Auto"; case .xbox: "Xbox"; case .iphone: "iPhone" }
-    }
-    func usesPhone(phoneHasController: Bool) -> Bool {
-        switch self { case .automatic: phoneHasController; case .xbox: false; case .iphone: true }
-    }
-    static func saved(in defaults: UserDefaults = .standard) -> Self {
-        defaults.string(forKey: key).flatMap(Self.init(rawValue:)) ?? .automatic
-    }
-}
-enum GTASharpness: String, CaseIterable {
-    case off, automatic, stronger
-    static let key = "turbo.gtaSharpness"
-    var label: String {
-        switch self { case .off: "Aus"; case .automatic: "Auto"; case .stronger: "Mehr" }
-    }
-    func amount(base: Int) -> Int {
-        switch self {
-        case .off: 0
-        case .automatic: min(10, max(0, base))
-        case .stronger: min(10, max(0, base) + 2)
-        }
-    }
-    static func saved(in defaults: UserDefaults = .standard) -> Self {
-        defaults.string(forKey: key).flatMap(Self.init(rawValue:)) ?? .automatic
-    }
-}
-
-enum GTAPictureTuning {
-    static let pacingKey = "turbo.gtaPacing"
-    static func pacingEnabled(requested: Bool, usesGeneratedFrames: Bool) -> Bool {
-        requested && !usesGeneratedFrames
-    }
-}
-
-#endif
-
 /// One Remote Play / xCloud session. Port of Greenlight's stream page + streammanager + player flow.
 @MainActor
 final class StreamSession: ObservableObject {
@@ -112,7 +57,7 @@ final class StreamSession: ObservableObject {
     }
 
     var gtaModeLabel: String {
-        if gtaComparisonBypass { return "Direkt · ohne Zwischenbilder" }
+        if gtaComparisonBypass { return "Vergleich ohne Zwischenbilder" }
         let status = renderer?.frameGenerationStatus.lowercased() ?? ""
         if status.contains("thermal protection") { return "Hitzeschutz" }
         if status.contains("passthrough") || status.contains("behind:") || status.contains("needs an 8-bit") { return "Originalbilder" }
@@ -148,7 +93,7 @@ final class StreamSession: ObservableObject {
 
     private var automaticReport: [String: Any] {
         ["profile": "GTA VI TV Auto", "request": "1920x1080", "codec": "H.264 preference, fallback allowed",
-         "frameGeneration": gtaComparisonBypass ? "off" : "turbo", "upscaler": "spatial when enlarging", "controllerOnConsole": sendsNoInput]
+         "frameGeneration": "turbo", "upscaler": "spatial when enlarging", "controllerOnConsole": sendsNoInput]
     }
 
     /// nil when Metal couldn't be set up; `run()` then fails the session with `rendererError`.
@@ -182,17 +127,13 @@ final class StreamSession: ObservableObject {
     init(target: StreamTarget, auth: AuthManager) {
         self.target = target
         self.auth = auth
-        #if os(iOS)
-        self.gameProfile = TurboGameProfile.forSession(isConsole: target.kind == .home, enabled: true)
-        #else
         self.gameProfile = TurboGameProfile.forSession(isConsole: target.kind == .home, enabled: AppSettings.shared.gtaTVMode)
-        #endif
         let made = Result { try MetalVideoRenderer() }
         renderer = try? made.get()
         if case .failure(let error) = made { rendererError = error.localizedDescription } else { rendererError = nil }
         #if os(iOS)
-        self.gtaControllerOnPhone = GTAControllerRoute.saved().usesPhone(phoneHasController: GamepadInput.anyConnected)
-        self.gtaComparisonBypass = GTAPlayStyle.saved().bypass
+        // If a pad is already paired to the phone, keep it usable. Otherwise prefer the console route.
+        self.gtaControllerOnPhone = GamepadInput.anyConnected
         #else
         self.gtaControllerOnPhone = true
         #endif
@@ -643,17 +584,10 @@ final class StreamSession: ObservableObject {
             renderer?.frameCounter.enabled = true
             renderer?.turboDiagnosticsEnabled = true
             renderer?.deband = true
-            #if os(iOS)
-            renderer?.sharpness = GTASharpness.saved().amount(base: profile.sharpness)
-            renderer?.framePacing = GTAPictureTuning.pacingEnabled(
-                requested: UserDefaults.standard.bool(forKey: GTAPictureTuning.pacingKey),
-                usesGeneratedFrames: !gtaComparisonBypass)
-            #else
             renderer?.sharpness = profile.sharpness
-            renderer?.framePacing = false
-            #endif
             renderer?.ambient = false
             renderer?.edr = profile.edr
+            renderer?.framePacing = false
             renderer?.chromaUpsampling = true
             return
         }
