@@ -38,9 +38,9 @@
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>iGreenLight connects directly to your Xbox on the local network for Remote Play.</string>
+	<string>iGreenLight verbindet sich für Remote Play direkt mit deiner Xbox im lokalen Netzwerk.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>iGreenLight uses the microphone for party/game chat with your Xbox.</string>
+	<string>iGreenLight benötigt das Mikrofon für den Sprachchat auf deiner Xbox.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
