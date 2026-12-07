@@ -715,6 +715,12 @@ final class StreamSession: ObservableObject {
         }
     }
 
+    /// A manual retry should not open a new Xbox session while the previous DELETE is still in flight.
+    static func finishPendingDeletes() async {
+        let closing = Array(pendingDeletes.values)
+        for task in closing { await task.value }
+    }
+
     /// Stops every session and returns the server-side deletes that are still running. Without this, quitting
     /// mid-stream exits before the DELETE is sent and the console or cloud slot stays allocated until it times out.
     static func stopAllForTermination(reason: String = "Disconnected") -> [Task<Void, Never>] {
