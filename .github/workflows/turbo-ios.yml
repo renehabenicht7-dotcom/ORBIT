@@ -33,6 +33,7 @@ jobs:
           bash scripts/test-turbo-policy.sh
           bash scripts/test-gta-session-policy.sh
           bash scripts/test-turbo-telemetry.sh
+          bash scripts/test-turbo-hud.sh
 
       - name: Build unsigned iPhone app
         run: scripts/make-ipa.sh "$RUNNER_TEMP/turbo-ipa"
