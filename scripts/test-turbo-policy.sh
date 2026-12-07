@@ -46,7 +46,19 @@ check(!delivery.accepts(reservedBeforeSwitch) && delivery.accepts(reservedBefore
 delivery.invalidate()
 delivery.invalidate()
 check(!delivery.accepts(reservedBeforePause) && delivery.accepts(delivery.current), "suspend and resume cannot revive prior frames")
-print("Turbo policy and delivery: 14 checks passed")
+var setup = FrameDeliveryEpoch()
+setup.invalidate()
+let first720 = setup.current
+setup.invalidate()
+let pending576 = setup.current
+check(!setup.accepts(first720) && setup.accepts(pending576), "obsolete asynchronous setup cannot replace the requested format")
+setup.invalidate()
+let second720 = setup.current
+check(!setup.accepts(first720) && !setup.accepts(pending576) && setup.accepts(second720),
+      "returning to the same format allows only the latest setup ticket")
+setup.invalidate()
+check(!setup.accepts(second720), "reset rejects a setup that was still running")
+print("Turbo policy, delivery and setup: 17 checks passed")
 SWIFT
 } > "$temp/main.swift"
 "${SWIFTC:-swiftc}" "$temp/main.swift" -o "$temp/test-turbo"
