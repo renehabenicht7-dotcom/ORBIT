@@ -1,32 +1,46 @@
 name: Turbo iOS (unsigned)
+run-name: R02 iPhone test IPA Intel SDK 26
 
 on:
   workflow_dispatch:
+  push:
+    branches: ["dev/r02-stability"]
+    paths: [".github/workflows/turbo-ios.yml"]
 
 permissions:
   contents: read
 
 concurrency:
   group: turbo-ios-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   unsigned-ipa:
-    if: github.event_name == 'workflow_dispatch'
-    runs-on: xcode-27
+    runs-on: macos-26-intel
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: 8025b57dab65e720eb7b979c6b76c30833dfaca9
           persist-credentials: false
 
       - name: Record actual compiler and SDK
         run: |
           xcodebuild -version
+          if ! xcrun metal --version; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          xcrun metal --version
           sdk="$(xcrun --sdk iphoneos --show-sdk-version)"
           echo "iOS SDK: $sdk"
-          test "${sdk%%.*}" -ge 27
-          git rev-parse HEAD
+          test "${sdk%%.*}" -eq 26
+          test "$(git rev-parse HEAD)" = 8025b57dab65e720eb7b979c6b76c30833dfaca9
+          mkdir -p "$RUNNER_TEMP/turbo-ipa"
+          {
+            git rev-parse HEAD
+            xcodebuild -version
+            echo "iOS SDK: $sdk"
+          } > "$RUNNER_TEMP/turbo-ipa/BuildInfo.txt"
 
       - name: Test adaptive policy
         run: |
@@ -100,5 +114,6 @@ jobs:
           path: |
             ${{ runner.temp }}/turbo-ipa/*.ipa
             ${{ runner.temp }}/turbo-ipa/SHA256SUMS.txt
+            ${{ runner.temp }}/turbo-ipa/BuildInfo.txt
           if-no-files-found: error
           retention-days: 7
