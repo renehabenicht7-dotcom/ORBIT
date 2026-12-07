@@ -6,11 +6,11 @@ struct ConsoleListView: View {
     @EnvironmentObject var settings: AppSettings
     @Environment(\.startStream) private var startStream
 
-    private var playButtonLabel: String {
+    private var setupTip: String {
         #if os(iOS)
-        "Spielen"
+        "Aktiviere auf der Xbox die Remotefunktionen, nutze zum Test dasselbe Heimnetz und prüfe auf dem iPhone die Freigabe für „Lokales Netzwerk“."
         #else
-        settings.gtaTVMode ? "Verbinden & spielen" : "Remote Play starten"
+        "Aktiviere auf der Xbox unter Einstellungen → Geräte und Verbindungen die Remotefunktionen."
         #endif
     }
 
@@ -29,19 +29,14 @@ struct ConsoleListView: View {
                     ContentUnavailableView("Konsolen konnten nicht geladen werden", systemImage: "exclamationmark.triangle", description: Text(err))
                 } else if library.consoles.isEmpty {
                     ContentUnavailableView("Keine Konsole gefunden", systemImage: "tv.slash",
-                                           description: Text("Aktiviere auf der Xbox unter Einstellungen → Geräte und Verbindungen die Remotefunktionen."))
+                                           description: Text(setupTip))
                 } else {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 270), spacing: 18, alignment: .top)], spacing: 18) {
                         ForEach(library.consoles) { c in
-                            ConsoleCard(console: c, playLabel: playButtonLabel) { startStream(StreamTarget(kind: .home, id: c.id, name: c.name)) }
+                            ConsoleCard(console: c, playLabel: settings.gtaTVMode ? "Verbinden & spielen" : "Remote Play starten") { startStream(StreamTarget(kind: .home, id: c.id, name: c.name)) }
                         }
                     }
                 }
-                #if os(iOS)
-                if !library.consoles.isEmpty, library.consolesError == nil {
-                    SimpleGTAControls()
-                }
-                #endif
             }
             .padding(24)
         }

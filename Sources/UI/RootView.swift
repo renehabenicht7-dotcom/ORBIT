@@ -2,14 +2,7 @@ import SwiftUI
 
 enum HomeTab: String, CaseIterable {
     case consoles = "Consoles", cloud = "Cloud Gaming", settings = "Settings"
-    var title: String { switch self { case .consoles: "Konsolen"; case .cloud: "Cloud"; case .settings: accountTabLabel } }
-    private var accountTabLabel: String {
-        #if os(iOS)
-        "Konto"
-        #else
-        "Einstellungen"
-        #endif
-    }
+    var title: String { switch self { case .consoles: "Konsolen"; case .cloud: "Cloud"; case .settings: "Einstellungen" } }
     var icon: String { switch self { case .consoles: "tv"; case .cloud: "cloud"; case .settings: "gearshape" } }
 }
 

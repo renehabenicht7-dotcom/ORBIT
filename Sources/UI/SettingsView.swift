@@ -3,34 +3,6 @@ import SwiftUI
 import ServiceManagement
 #endif
 
-#if os(iOS)
-/// The GTA controls live on the console screen and in the stream. This screen is account-only.
-struct SettingsView: View {
-    @EnvironmentObject var auth: AuthManager
-    @State private var showLicenses = false
-
-    var body: some View {
-        if showLicenses {
-            LicensesView { showLicenses = false }
-        } else {
-            PadScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    PageHeader(title: "Konto") { EmptyView() }
-                    Label(auth.gamertag ?? "Angemeldet", systemImage: "person.crop.circle")
-                        .font(.headline)
-                    XboxRow(id: "account-licenses", title: "Open-Source-Lizenzen", action: { showLicenses = true }) {
-                        Image(systemName: "chevron.right").foregroundStyle(Xbox.secondaryText)
-                    }
-                    XboxRow(id: "account-signout", title: "Abmelden", action: { auth.signOut() }) {
-                        Image(systemName: "rectangle.portrait.and.arrow.right").foregroundStyle(Xbox.secondaryText)
-                    }
-                }
-                .padding(24)
-            }
-        }
-    }
-}
-#else
 /// Settings as a console-style list: every row can be reached with the controller; A toggles or steps a value,
 /// left / right step it either way.
 struct SettingsView: View {
@@ -38,7 +10,7 @@ struct SettingsView: View {
     @EnvironmentObject var auth: AuthManager
     @State private var showExpert = false
     #if os(iOS)
-    @AppStorage("turbo.videoOutput") private var videoOutput: StreamVideoOutput = .phone
+    @AppStorage("turbo.videoOutput") private var videoOutput: StreamVideoOutput = .automatic
     #endif
     @State private var showLog = false
     @State private var showLicenses = false
@@ -126,7 +98,8 @@ struct SettingsView: View {
 
                 XboxSection(title: "Übertragung") {
                     XboxChoiceRow(id: "set-quality", title: "Videoqualität",
-                                  detail: "Maximal 1440p bei Remote Play; Cloud Gaming nutzt das Serverprofil (bis 1080p HQ). Bei Aussetzern eine niedrigere Stufe testen.",
+                                  detail: "Legt die gewünschte Auflösung fest.",
+                                  caution: "Bei Rucklern zuerst eine Stufe zurück, z. B. von 1080p HQ auf 1080p. Mehr Auflösung ist nicht immer flüssiger.",
                                   options: StreamQuality.allCases, label: { germanOption($0.label) }, selection: $settings.quality)
                     XboxToggleRow(id: "set-hold", title: "Gewählte Auflösung erneut anfragen",
                                   detail: "Fragt nach fünf Sekunden unter der Zielauflösung erneut an, höchstens dreimal.",
@@ -144,18 +117,21 @@ struct SettingsView: View {
                 XboxSection(title: "Bild") {
                     XboxChoiceRow(id: "set-scaling", title: "Bildformat", options: ScalingMode.allCases, label: { germanOption($0.label) }, selection: $settings.scaling)
                     XboxChoiceRow(id: "set-upscaler", title: "Hochskalierung",
-                                  detail: "Apples VideoToolbox-Modell kann Quellen bis 1280 Pixel Breite hochskalieren. Bei größeren Quellen übernimmt MetalFX.",
+                                  detail: "Rechnet das Bild größer.",
+                                  caution: "Wenn das iPhone heiß wird oder das Bild ruckelt, eine Stufe runter oder ausschalten. Den Bildratenschutz anlassen.",
                                   options: Upscaler.allCases, label: { germanOption($0.label) }, selection: $settings.upscaler)
                     if settings.upscaler != .off {
                     XboxToggleRow(id: "set-protectfps", title: "Hochskalierung bei Wärme oder hoher Last reduzieren",
-                                  detail: "Reduziert die Hochskalierung bei Hitze oder hoher GPU-Last und hebt sie erst bei stabiler Leistung wieder an.",
+                                  detail: "Reduziert die Hochskalierung bei Hitze oder hoher Last.",
+                                  caution: "Am besten anlassen. Ohne Schutz kann die Hochskalierung bei Hitze den Stream zusätzlich ausbremsen.",
                                   isOn: $settings.protectFrameRate)
                     }
                     XboxToggleRow(id: "set-deband", title: "Farbverläufe glätten",
                                   detail: "Glättet sichtbare Farbstufen in Himmel, Nebel oder dunklen Bereichen, ohne Kanten gezielt zu verändern.",
                                   isOn: $settings.deband)
                     XboxChoiceRow(id: "set-sharpness", title: "Schärfe",
-                                  detail: "Betont feine Details. Bei sichtbarem Kompressionsrauschen schwächer einstellen.",
+                                  detail: "Betont Bildkanten und Details.",
+                                  caution: "Immer nur eine Stufe mehr ausprobieren. Wenn Kanten helle Ränder bekommen oder Details flimmern, wieder runterstellen.",
                                   options: Array(0...10), label: { $0 == 0 ? "Aus" : "\($0)" }, selection: $settings.sharpness)
                     if settings.sharpness > 0 || settings.deband {
                     XboxToggleRow(id: "set-adaptivesharp", title: "Bei Bildartefakten weniger nachschärfen",
@@ -174,7 +150,8 @@ struct SettingsView: View {
                                   detail: "Verstärkt Highlights im SDR-Stream. Das ist kein natives HDR und kann auch Menüs und Untertitel aufhellen.",
                                   options: EDRExpansion.allCases, label: { germanOption($0.label) }, selection: $settings.edrExpansion)
                     XboxToggleRow(id: "set-pacing", title: "Bildrhythmus glätten (etwa 8 ms zusätzlich)",
-                                  detail: "Puffert ungefähr ein halbes Bild für gleichmäßigere Bewegung. Mit Zwischenbildern nicht verfügbar.",
+                                  detail: "Zeigt eintreffende Bilder in gleichmäßigeren Abständen.",
+                                  caution: "Kostet bei 60 Bildern/s etwa 8 ms. Wenn die Steuerung träger wirkt, ausschalten. Nicht mit Zwischenbildern kombinierbar.",
                                   disabled: settings.frameGeneration != .off, isOn: $settings.framePacing)
                     #if os(macOS)
                     XboxToggleRow(id: "set-fullscreen", title: "Streams im Vollbild starten", isOn: $settings.startFullscreen)
@@ -249,13 +226,22 @@ struct SettingsView: View {
                         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
                         Platform.reveal(url)
                     }) { Image(systemName: "folder").foregroundStyle(Xbox.secondaryText) }
-                    XboxChoiceRow(id: "set-codec", title: "Bevorzugter Videocodec", options: VideoCodecPreference.allCases, label: { germanOption($0.label) }, selection: $settings.codecPreference)
+                    XboxChoiceRow(id: "set-codec", title: "Bevorzugter Videocodec",
+                                  detail: "Wählt einen Video-Codec bevorzugt aus.",
+                                  caution: "Wenn du nicht weißt, was deine Xbox unterstützt, den Standard lassen. Ein anderer Codec kann den Start erschweren.", options: VideoCodecPreference.allCases, label: { germanOption($0.label) }, selection: $settings.codecPreference)
                     XboxToggleRow(id: "set-codeconly", title: "Nur bevorzugten Codec anbieten (kein H.264-Ersatz)",
-                                  detail: "Ohne H.264-Ersatz kann der Streamstart scheitern.",
+                                  detail: "Verzichtet auf H.264 als Ausweichcodec.",
+                                  caution: "Am besten auslassen. Ohne Ausweichcodec kann die Verbindung scheitern.",
                                   isOn: $settings.codecOnlyPreferred)
-                    XboxChoiceRow(id: "set-profile", title: "Clientprofil (os.name)", options: ClientProfile.allCases, label: { germanOption($0.label) }, selection: $settings.clientProfile)
-                    XboxChoiceRow(id: "set-sdk", title: "Clientkennung", options: SDKProfile.allCases, label: { germanOption($0.label) }, selection: $settings.sdkProfile)
+                    XboxChoiceRow(id: "set-profile", title: "Clientprofil (os.name)",
+                                  detail: "Gibt an, welchen Client die App beim Verbindungsaufbau meldet.",
+                                  caution: "Bei Problemen mit dem Streamstart auf das vorherige Clientprofil zurückstellen.", options: ClientProfile.allCases, label: { germanOption($0.label) }, selection: $settings.clientProfile)
+                    XboxChoiceRow(id: "set-sdk", title: "Clientkennung",
+                                  detail: "Ändert die beim Start gemeldete Clientkennung.",
+                                  caution: "Nur ändern, wenn du ein konkretes Problem prüfst. Wenn der Stream nicht startet, auf die vorherige Kennung zurück.", options: SDKProfile.allCases, label: { germanOption($0.label) }, selection: $settings.sdkProfile)
                     XboxChoiceRow(id: "set-bitrate", title: "Obergrenze der Videobitrate",
+                                  detail: "Begrenzt die Datenrate des Videos.",
+                                  caution: "Bei „Keine (Serverstandard)“ lassen, solange die Verbindung stabil ist. Eine zu niedrige Grenze verschlechtert das Bild.",
                                   options: [0] + [5, 10, 15, 20, 25, 30, 40, 50, 60, 80, 100].map { $0 * 1000 },
                                   label: { $0 == 0 ? "Keine (Serverstandard)" : "\($0 / 1000) Mbit/s" }, selection: $settings.maxVideoBitrateKbps)
                     XboxToggleRow(id: "set-1610", title: "Bild im Format 16:10 anfragen",
@@ -268,16 +254,20 @@ struct SettingsView: View {
 
                 XboxSection(title: "Experimentell: Datenübertragung") {
                     XboxToggleRow(id: "set-rtx", title: "Erneutes Senden ermöglichen (RTX)",
-                                  detail: "Kann verlorene Videopakete erneut anfordern, falls die Xbox mitmacht. Experimentell; ab dem nächsten Stream.",
+                                  detail: "Versucht, verlorene Videopakete erneut anzufordern.",
+                                  caution: "Experimentell. Wenn der Stream nach der Änderung schlechter läuft oder nicht startet, ausschalten und neu verbinden.",
                                   isOn: $settings.offerRTX)
                     XboxToggleRow(id: "set-playout", title: "Wiedergabe mit niedriger Latenz",
-                                  detail: "Weniger Puffer kann Latenz sparen, bei schwankendem WLAN aber Ruckler verstärken. Experimentell; ab dem nächsten Stream.",
+                                  detail: "Wartet kürzer auf eintreffende Videodaten.",
+                                  caution: "Bei schwankendem WLAN auslassen. Der kleinere Puffer kann Aussetzer verstärken.",
                                   isOn: $settings.lowLatencyPlayout)
                     XboxToggleRow(id: "set-audiocatchup", title: "Ton nach Aussetzern schneller aufholen",
-                                  detail: "Der Ton kann nach einem Aussetzer schneller aufholen, dabei aber kurzfristig anders klingen. Experimentell.",
+                                  detail: "Lässt den Ton nach Aussetzern schneller aufholen.",
+                                  caution: "Wenn Stimmen oder Musik verzerrt klingen, wieder ausschalten.",
                                   isOn: $settings.fastAudioCatchUp)
                     XboxToggleRow(id: "set-framefeedback", title: "Bildzeitpunkte an den Server melden",
-                                  detail: "Meldet gezeigte Bilder an den Server. Die Wirkung auf der Xbox ist nicht bestätigt.",
+                                  detail: "Meldet die Bildzeitpunkte an den Server.",
+                                  caution: "Die Wirkung auf der Xbox ist nicht belegt. Bei Problemen ausschalten und neu verbinden.",
                                   isOn: $settings.frameTimingFeedback)
                 }
 
@@ -291,7 +281,8 @@ struct SettingsView: View {
                     }
                     #endif
                     XboxChoiceRow(id: "set-framegen", title: "Leistungsprofil",
-                                  detail: "Turbo passt Zwischenbilder an Last und Wärme an. Die Bildrate des Spiels selbst steigt dadurch nicht.",
+                                  detail: "Ergänzt Bilder zwischen den echten Spielbildern.",
+                                  caution: "Das Spiel selbst rendert nicht schneller. Bei Schlieren oder träger Steuerung Zwischenbilder ausschalten.",
                                   options: FrameGeneration.allCases, label: { germanOption($0.label) }, selection: $settings.frameGeneration)
                     let profile = TurboGameProfile.gtaVISeriesS
                     XboxRow(id: "set-gta-series-s", title: "\(profile.title) aktivieren", action: {
@@ -469,8 +460,6 @@ struct SettingsView: View {
                       label: { $0.isEmpty ? "Default (\(token?.defaultRegion?.name ?? "-"))" : $0 }, selection: selection)
     }
 }
-
-#endif
 
 /// Settings → About → Open-source licences: the texts in the bundle's `Licenses` folder.
 struct LicensesView: View {

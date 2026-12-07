@@ -140,11 +140,44 @@ struct XboxRow<Value: View>: View {
     let id: String
     let title: String
     var detail: String? = nil
+    var caution: String? = nil
     var adjust: ((Int) -> Void)? = nil
     let action: () -> Void
     @ViewBuilder var value: () -> Value
 
+    @State private var showsCaution = false
+
     var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 5) {
+                mainRow
+                if caution != nil {
+                    PadButton(id: id + "-warning", scale: 1.0, action: { showsCaution.toggle() }) { focused in
+                        Image(systemName: showsCaution ? "exclamationmark.circle.fill" : "exclamationmark.circle")
+                            .font(.system(size: 20, weight: .semibold))
+                            .foregroundStyle(Color(red: 1, green: 0.39, blue: 0.36))
+                            .frame(width: 44, height: 46)
+                            .background(focused ? Xbox.surfaceRaised : Xbox.surface,
+                                        in: RoundedRectangle(cornerRadius: Xbox.corner))
+                    }
+                    .accessibilityLabel("Warnhinweis: \(title)")
+                    .accessibilityValue(showsCaution ? "Geöffnet" : "Geschlossen")
+                    .accessibilityHint("Zeigt den Hinweis, ohne die Einstellung zu ändern")
+                }
+            }
+            if showsCaution, let caution {
+                Text(caution)
+                    .font(.footnote)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+                    .background(Color.red.opacity(0.13), in: RoundedRectangle(cornerRadius: Xbox.corner))
+            }
+        }
+    }
+
+    private var mainRow: some View {
         PadButton(id: id, scale: 1.0, adjust: adjust, action: action) { focused in
             HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
@@ -166,11 +199,12 @@ struct XboxToggleRow: View {
     let id: String
     let title: String
     var detail: String? = nil
+    var caution: String? = nil
     var disabled = false
     @Binding var isOn: Bool
 
     var body: some View {
-        XboxRow(id: id, title: title, detail: detail, adjust: { d in if !disabled { isOn = d > 0 } }, action: { if !disabled { isOn.toggle() } }) {
+        XboxRow(id: id, title: title, detail: detail, caution: caution, adjust: { d in if !disabled { isOn = d > 0 } }, action: { if !disabled { isOn.toggle() } }) {
             HStack(spacing: 8) {
                 Text(isOn ? "An" : "Aus").font(.callout).foregroundStyle(Xbox.secondaryText)
                 Capsule().fill(isOn ? Xbox.green : Color.white.opacity(0.2))
@@ -188,6 +222,7 @@ struct XboxChoiceRow<T: Hashable>: View {
     let id: String
     let title: String
     var detail: String? = nil
+    var caution: String? = nil
     let options: [T]
     let label: (T) -> String
     @Binding var selection: T
@@ -199,7 +234,7 @@ struct XboxChoiceRow<T: Hashable>: View {
     }
 
     var body: some View {
-        XboxRow(id: id, title: title, detail: detail, adjust: step, action: { step(1) }) {
+        XboxRow(id: id, title: title, detail: detail, caution: caution, adjust: step, action: { step(1) }) {
             HStack(spacing: 6) {
                 Image(systemName: "chevron.left").font(.caption2.weight(.bold)).foregroundStyle(Xbox.secondaryText)
                 Text(label(selection)).font(.callout.weight(.semibold)).foregroundStyle(Xbox.brightGreen)
