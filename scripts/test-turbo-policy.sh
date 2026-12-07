@@ -8,6 +8,7 @@ source=Sources/Render/FrameGeneration.swift
 {
   echo 'import Foundation'
   sed -n '/^enum FrameGeneration:/,/^}/p' "$source"
+  sed -n '/^\/\/ BEGIN FRAME CALLBACK WAIT/,/^\/\/ END FRAME CALLBACK WAIT/p' "$source"
   sed -n '/^\/\/ BEGIN FRAME DELIVERY EPOCH/,/^\/\/ END FRAME DELIVERY EPOCH/p' "$source"
   sed -n '/^\/\/ BEGIN TURBO POLICY/,/^\/\/ END TURBO POLICY/p' "$source"
   cat <<'SWIFT'
@@ -58,7 +59,30 @@ check(!setup.accepts(first720) && !setup.accepts(pending576) && setup.accepts(se
       "returning to the same format allows only the latest setup ticket")
 setup.invalidate()
 check(!setup.accepts(second720), "reset rejects a setup that was still running")
-print("Turbo policy, delivery and setup: 17 checks passed")
+let delivered = FrameCallbackWait()
+let first = delivered.submit()
+let second = delivered.submit()
+first(nil)
+first("duplicate must be ignored")
+check(delivered.wait(until: .now()) == .timedOut, "duplicate cannot finish a different pending ticket")
+second(nil)
+check(delivered.wait(until: .now()) == .complete, "both genuine callbacks complete the batch")
+let rejected = FrameCallbackWait()
+let rejectedFinish = rejected.submit()
+rejectedFinish("framework error")
+check(rejected.wait(until: .now()) == .failed("framework error"), "callback error is forwarded")
+let late = FrameCallbackWait()
+let lateFinish = late.submit()
+check(late.wait(until: .now() + .milliseconds(10)) == .timedOut, "missing callback has a bounded wait")
+let fresh = FrameCallbackWait()
+let freshFinish = fresh.submit()
+lateFinish(nil)
+check(fresh.wait(until: .now()) == .timedOut, "late callback cannot affect the next batch")
+freshFinish(nil)
+let absent = FrameCallbackWait()
+_ = absent.submit()
+check(absent.wait(until: .now()) == .timedOut, "never delivered callback does not block the caller")
+print("Turbo policy, delivery, setup and callback waits: 23 checks passed")
 SWIFT
 } > "$temp/main.swift"
 "${SWIFTC:-swiftc}" "$temp/main.swift" -o "$temp/test-turbo"
