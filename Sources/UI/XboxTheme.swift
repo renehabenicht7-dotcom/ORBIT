@@ -172,7 +172,7 @@ struct XboxToggleRow: View {
     var body: some View {
         XboxRow(id: id, title: title, detail: detail, adjust: { d in if !disabled { isOn = d > 0 } }, action: { if !disabled { isOn.toggle() } }) {
             HStack(spacing: 8) {
-                Text(isOn ? "On" : "Off").font(.callout).foregroundStyle(Xbox.secondaryText)
+                Text(isOn ? "An" : "Aus").font(.callout).foregroundStyle(Xbox.secondaryText)
                 Capsule().fill(isOn ? Xbox.green : Color.white.opacity(0.2))
                     .frame(width: 40, height: 22)
                     .overlay(alignment: isOn ? .trailing : .leading) { Circle().fill(.white).padding(3) }

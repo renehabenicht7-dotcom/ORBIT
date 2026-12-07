@@ -11,7 +11,7 @@ import GameController
 import UIKit
 
 /// An output preference, not the system's current AirPlay or HDMI connection state.
-private enum StreamVideoOutput: String, CaseIterable {
+enum StreamVideoOutput: String, CaseIterable {
     case automatic, hdmi, airPlay
 
     var label: String {
@@ -444,23 +444,23 @@ struct StreamView: View {
     @ViewBuilder var statusOverlay: some View {
         switch session.phase {
         case .streaming: EmptyView()
-        case .starting: StatusCard(title: session.target.name, detail: "Starting…", spinner: true) { cancelButton }
+        case .starting: StatusCard(title: session.target.name, detail: "Verbindung wird aufgebaut …", spinner: true) { cancelButton }
         case .provisioning(let s), .connecting(let s), .queued(let s):
             StatusCard(title: session.target.name, detail: s, spinner: true) { cancelButton }
         case .ended(let s):
-            StatusCard(title: "Stream ended", detail: s, spinner: false) { XboxButton(id: "stream-close", title: "Close") { dismiss() } }
+            StatusCard(title: "Stream beendet", detail: s, spinner: false) { XboxButton(id: "stream-close", title: "Schließen") { dismiss() } }
         case .failed(let s):
-            StatusCard(title: "Couldn't stream", detail: s, spinner: false) { XboxButton(id: "stream-close", title: "Close") { dismiss() } }
+            StatusCard(title: "Stream konnte nicht gestartet werden", detail: s, spinner: false) { XboxButton(id: "stream-close", title: "Schließen") { dismiss() } }
         }
     }
 
     private var cancelButton: some View {
         VStack(spacing: 10) {
-            XboxButton(id: "stream-cancel", title: "Cancel", prominent: false) { session.stop(); dismiss() }
+            XboxButton(id: "stream-cancel", title: "Abbrechen", prominent: false) { session.stop(); dismiss() }
             if PadNavigator.shared.padConnected {
                 HStack(spacing: 6) {
                     PadGlyph(kind: .sticks)
-                    Text("opens the menu during the stream").font(.footnote).foregroundStyle(Xbox.secondaryText)
+                    Text("öffnet das Menü während des Streams").font(.footnote).foregroundStyle(Xbox.secondaryText)
                 }
             }
         }
@@ -468,7 +468,7 @@ struct StreamView: View {
 
     var diagnosticsOverlay: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text("DIAGNOSTICS").bold()
+            Text("DIAGNOSE").bold()
             ForEach(Array(session.diagnosticsLines.enumerated()), id: \.offset) { Text($0.element) }
         }
         .font(.system(size: overlayFont, design: .monospaced))
@@ -486,8 +486,8 @@ struct StreamView: View {
         TimelineView(.periodic(from: .now, by: 0.5)) { _ in
             let r = session.renderer?.frameCounter.reading(at: CACurrentMediaTime()) ?? (real: 0, shown: 0)
             VStack(alignment: .trailing, spacing: 1) {
-                Text("real \(r.real)")
-                if settings.frameGeneration != .off { Text("real + generated \(r.shown)") }
+                Text("Original \(r.real)")
+                if settings.frameGeneration != .off { Text("Original + generated \(r.shown)") }
             }
             .font(.system(size: overlayFont, weight: .semibold, design: .monospaced))
             .foregroundStyle(.white)
@@ -503,19 +503,19 @@ struct StreamView: View {
         let s = session.stats
         return VStack(alignment: .leading, spacing: 2) {
             Text("\(s.resolution) @ \(Int(s.fps)) fps  \(s.codec)")
-            Text(String(format: "%.1f Mbps  RTT %@  jitter %.1f ms  lost %d", s.bitrateMbps, s.rttMs.map { String(format: "%.0f ms", $0) } ?? "-", s.jitterMs, s.packetsLost))
-            if let d = s.decodeMs { Text(String(format: "decode %.1f ms", d)) }
-            Text("path: \(s.path)")
-            Text("server video: \(s.serverSize ?? "-")  requested: \(settings.requestedSize.width)x\(settings.requestedSize.height)")
-            Text("upscale: \(s.upscale)  [\(settings.scaling.rawValue)]")
-            if settings.spatialFill.isSmart || settings.spatialFill.isGenerated || (settings.spatialFill == .panoramic && settings.spatialFillHUD) { Text("spatial fill: \(session.renderer?.spatialFillStatus ?? "-")") }
-            if settings.frameGeneration != .off { Text("frame generation: \(session.renderer?.frameGenerationStatus ?? "-")") }
-            if let note = s.frameRateNote { Text("protect frame rate: \(note)").foregroundStyle(.orange) }
-            if let note = s.sharpenNote { Text("adaptive: \(note)") }
-            Text("render cost: \(session.renderer?.timingSummary ?? "-")")
-            Text("pacing: \(session.renderer?.pacingSummary ?? "-")")
+            Text(String(format: "%.1f Mbit/s · RTT %@ · Jitter %.1f ms · %d verloren", s.bitrateMbps, s.rttMs.map { String(format: "%.0f ms", $0) } ?? "-", s.jitterMs, s.packetsLost))
+            if let d = s.decodeMs { Text(String(format: "Decodierung %.1f ms", d)) }
+            Text("Verbindungsweg: \(s.path)")
+            Text("Serverbild: \(s.serverSize ?? "-") · angefragt: \(settings.requestedSize.width)x\(settings.requestedSize.height)")
+            Text("Hochskalierung: \(s.upscale)  [\(settings.scaling.rawValue)]")
+            if settings.spatialFill.isSmart || settings.spatialFill.isGenerated || (settings.spatialFill == .panoramic && settings.spatialFillHUD) { Text("Bildfüllung: \(session.renderer?.spatialFillStatus ?? "-")") }
+            if settings.frameGeneration != .off { Text("Zwischenbilder: \(session.renderer?.frameGenerationStatus ?? "-")") }
+            if let note = s.frameRateNote { Text("Bildratenschutz: \(note)").foregroundStyle(.orange) }
+            if let note = s.sharpenNote { Text("Automatische Anpassung: \(note)") }
+            Text("Renderzeit: \(session.renderer?.timingSummary ?? "-")")
+            Text("Bildrhythmus: \(session.renderer?.pacingSummary ?? "-")")
             Text(s.freezeLine).foregroundStyle(s.freezeIsRecent ? .orange : .white)
-            Text("controllers: \(GamepadInput.shared.controllerNames.joined(separator: ", ").isEmpty ? "keyboard" : GamepadInput.shared.controllerNames.joined(separator: ", "))")
+            Text("Controller: \(GamepadInput.shared.controllerNames.joined(separator: ", ").isEmpty ? "Tastatur" : GamepadInput.shared.controllerNames.joined(separator: ", "))")
         }
         .font(.system(size: overlayFont, design: .monospaced))
         .foregroundStyle(.white)
@@ -556,24 +556,24 @@ struct StreamControls: View {
     @Environment(\.dismiss) private var dismiss
 
     private var disconnect: some View {
-        Button("Disconnect", systemImage: "xmark.circle") { session.stop(); dismiss() }
+        Button("Verbindung trennen", systemImage: "xmark.circle") { session.stop(); dismiss() }
     }
 
     var body: some View {
         if closeFirst { disconnect }
         #if os(macOS)
-        Button("Full Screen", systemImage: "arrow.up.left.and.arrow.down.right") { StreamWindow.current?.toggleFullScreen(nil) }
+        Button("Vollbild", systemImage: "arrow.up.left.and.arrow.down.right") { StreamWindow.current?.toggleFullScreen(nil) }
             .help("Toggle full screen (⌃⌘F)")
         #else
         if !passive {
-            Button("On-screen controls", systemImage: touchControls ? "gamecontroller.fill" : "gamecontroller") { touchControls.toggle() }
+            Button("Touch-Steuerung", systemImage: touchControls ? "gamecontroller.fill" : "gamecontroller") { touchControls.toggle() }
         }
         #endif
         if !passive {
-            Button("Guide", systemImage: "xbox.logo") { session.sendGuideButton() }.help("Press the Xbox button")
+            Button("Xbox-Menü", systemImage: "xbox.logo") { session.sendGuideButton() }.help("Xbox-Taste drücken")
         }
-        Button("Stats", systemImage: "chart.bar") { showStats.toggle() }.help("Toggle stats overlay")
-        Button("Options", systemImage: "slider.horizontal.3") { menuOpen.toggle() }.help("Stream options")
+        Button("Statistik", systemImage: "chart.bar") { showStats.toggle() }.help("Statistik ein- oder ausblenden")
+        Button("Menü", systemImage: "slider.horizontal.3") { menuOpen.toggle() }.help("Stream-Optionen")
         if !closeFirst { disconnect }
     }
 }
@@ -587,26 +587,76 @@ struct StreamMenu: View {
     let gtaReport: String
     @State private var gtaDiagnosticsOpen = false
     #if os(iOS)
+    @State private var advancedControls = false
     @Binding var touchControls: Bool
     @AppStorage("turbo.videoOutput") private var videoOutput: StreamVideoOutput = .automatic
     #endif
     @EnvironmentObject var settings: AppSettings
     @Environment(\.dismiss) private var dismiss
     private var passive: Bool { session.sendsNoInput }
-    @State private var captureLabel = "Capture test frame"
+    @State private var captureLabel = "Testbild speichern"
 
     /// Saves the next decoded frame for the Spatial Fill harness; the row says where it went.
     private func captureTestFrame() {
         guard let renderer = session.renderer else { return }
-        captureLabel = "Capturing…"
+        captureLabel = "Wird gespeichert …"
         renderer.captureTestFrame(into: AppSettings.spatialFillFramesURL) { result in
             DispatchQueue.main.async {
                 switch result {
-                case .success(let url): captureLabel = "Saved \(url.lastPathComponent)"
-                case .failure: captureLabel = "Capture failed (see the log)"
+                case .success(let url): captureLabel = "Gespeichert: \(url.lastPathComponent)"
+                case .failure: captureLabel = "Speichern fehlgeschlagen (siehe Protokoll)"
                 }
             }
         }
+    }
+
+    @ViewBuilder private var manualOptions: some View {
+        if !passive {
+            XboxRow(id: "menu-guide", title: "Xbox-Taste drücken", action: { isOpen = false; session.sendGuideButton() }) { Image(systemName: "xbox.logo").foregroundStyle(Xbox.secondaryText) }
+        }
+        XboxChoiceRow(id: "menu-quality", title: session.target.kind == .home ? "Videoqualität" : "Videoqualität (nächster Stream)",
+                      options: StreamQuality.allCases, label: { germanOption($0.label) }, selection: $settings.quality)
+        XboxChoiceRow(id: "menu-scaling", title: "Bildformat", options: ScalingMode.allCases, label: { germanOption($0.label) }, selection: $settings.scaling)
+        XboxChoiceRow(id: "menu-upscaler", title: "Hochskalierung", options: Upscaler.allCases, label: { germanOption($0.label) }, selection: $settings.upscaler)
+        XboxToggleRow(id: "menu-deband", title: "Farbverläufe glätten", isOn: $settings.deband)
+        XboxChoiceRow(id: "menu-sharpness", title: "Schärfe", options: Array(0...10), label: { $0 == 0 ? "Aus" : "\($0)" }, selection: $settings.sharpness)
+        if settings.scaling == .fit || settings.spatialFill.isGenerated {
+            XboxToggleRow(id: "menu-ambient", title: "Leuchtende Bildränder", isOn: $settings.ambientBars)
+        }
+        XboxChoiceRow(id: "menu-spatialfill", title: "Bildfüllung (experimentell)", options: SpatialFillMode.allCases, label: { germanOption($0.label) }, selection: $settings.spatialFill)
+        if settings.spatialFill.isSmart {
+            XboxChoiceRow(id: "menu-spatialfill-style", title: "Art der Bildfüllung", options: SpatialFillStyle.allCases, label: { germanOption($0.label) }, selection: $settings.spatialFillStyle)
+        }
+        if settings.spatialFill.isSmart || settings.spatialFill == .panoramic {
+            XboxToggleRow(id: "menu-spatialfill-hud", title: "Spielanzeigen unverzerrt lassen", isOn: $settings.spatialFillHUD)
+        }
+        if settings.spatialFill.isGenerated {
+            XboxToggleRow(id: "menu-spatialfill-genhud", title: "Spielanzeigen nicht in Bildränder übernehmen", isOn: $settings.spatialFillGeneratedHUD)
+        }
+        if settings.spatialFillCapture {
+            XboxRow(id: "menu-capture", title: captureLabel, action: captureTestFrame) { Image(systemName: "camera").foregroundStyle(Xbox.secondaryText) }
+        }
+        XboxChoiceRow(id: "menu-framegen", title: "Zwischenbilder (experimentell)", options: FrameGeneration.allCases, label: { germanOption($0.label) }, selection: $settings.frameGeneration)
+        XboxChoiceRow(id: "menu-edr", title: "Helle Bildbereiche verstärken (HDR)", options: EDRExpansion.allCases, label: { germanOption($0.label) }, selection: $settings.edrExpansion)
+        XboxToggleRow(id: "menu-pacing", title: "Bildrhythmus glätten", disabled: settings.frameGeneration != .off, isOn: $settings.framePacing)
+        XboxToggleRow(id: "menu-stats", title: "Statistik einblenden", isOn: $showStats)
+        XboxToggleRow(id: "menu-framecounter", title: "Bildrate einblenden", isOn: $settings.frameCounter)
+        if session.target.kind == .home {
+            XboxToggleRow(id: "menu-onconsole", title: "Controller direkt an der Xbox", isOn: $settings.controllerOnConsole)
+        }
+        if !passive {
+            XboxChoiceRow(id: "menu-kbm", title: "Tastatur und Maus", options: KeyboardMouseMode.allCases, label: { germanOption($0.label) }, selection: $settings.keyboardMouse)
+        }
+        if !passive, settings.keyboardMouse == .mouseAim {
+        XboxChoiceRow(id: "menu-mouseaim-sens", title: "Mausempfindlichkeit", options: Array(1...10), label: { "\($0)" }, selection: $settings.mouseAimSensitivity)
+        XboxChoiceRow(id: "menu-mouseaim-curve", title: "Feine Mausbewegungen", options: [0, 1, 2], label: { ["Linear", "Verstärkt", "Stark"][$0] }, selection: $settings.mouseAimCurve)
+        XboxChoiceRow(id: "menu-mouseaim-vertical", title: "Vertikale Mausgeschwindigkeit", options: [50, 75, 100, 125, 150, 175, 200], label: { "\($0)%" }, selection: $settings.mouseAimVertical)
+        XboxChoiceRow(id: "menu-mouseaim-aiming", title: "Mausgeschwindigkeit beim Zielen", options: [50, 60, 70, 80, 90, 100, 125, 150], label: { "\($0)%" }, selection: $settings.mouseAimAiming)
+        }
+        #if os(iOS)
+        XboxToggleRow(id: "menu-touch", title: "Touch-Steuerung", disabled: passive, isOn: $touchControls)
+        #endif
+        XboxRow(id: "menu-keyframe", title: "Neues Vollbild anfordern", action: { session.requestKeyframe() }) { Image(systemName: "arrow.clockwise").foregroundStyle(Xbox.secondaryText) }
     }
 
     var body: some View {
@@ -614,15 +664,28 @@ struct StreamMenu: View {
             Color.black.opacity(0.35).ignoresSafeArea().onTapGesture { isOpen = false }
             VStack(spacing: 0) {
                 HStack {
-                    Image(systemName: "gamecontroller.fill").font(.title2)
-                    Text(session.target.name).font(.title3.bold()).lineLimit(1)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Stream-Menü").font(.title3.bold())
+                        Text(session.target.name).font(.caption).foregroundStyle(Xbox.secondaryText).lineLimit(1)
+                    }
+                    .accessibilityElement(children: .combine)
                     Spacer()
                 }
                 .foregroundStyle(.white)
                 .padding(.horizontal, 18).padding(.top, 16).padding(.bottom, 8)
                 PadScrollView {
                     VStack(spacing: 6) {
-                        XboxRow(id: "menu-resume", title: "Resume", action: { isOpen = false }) { Image(systemName: "play.fill").foregroundStyle(Xbox.brightGreen) }
+                        XboxRow(id: "menu-resume", title: "Weiterspielen", action: { isOpen = false }) { Image(systemName: "play.fill").foregroundStyle(Xbox.brightGreen) }
+                        #if os(iOS)
+                        XboxChoiceRow(id: "menu-external-video", title: "TV-Ausgabe",
+                                      options: StreamVideoOutput.allCases, label: \.label, selection: $videoOutput)
+                        if videoOutput == .airPlay {
+                            Text("AirPlay-Empfänger am Fire TV öffnen. Dann am iPhone unter „Bildschirmsynchronisierung“ auswählen. HDMI-Kabel ggf. trennen.")
+                                .font(.caption)
+                                .foregroundStyle(Xbox.secondaryText)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        #endif
                         if session.usesGTAAuto {
                             XboxRow(id: "gta-controller-route", title: passive ? "Controller über App nutzen" : "Controller an Xbox nutzen", action: {
                                 session.setGTAControllerOnPhone(passive)
@@ -643,68 +706,22 @@ struct StreamMenu: View {
                                               isOn: Binding(get: { session.gtaComparisonBypass }, set: { session.setGTAComparisonBypass($0) }))
                             }
                         } else {
-                        if !passive {
-                            XboxRow(id: "menu-guide", title: "Press the Xbox button", action: { isOpen = false; session.sendGuideButton() }) { Image(systemName: "xbox.logo").foregroundStyle(Xbox.secondaryText) }
+                            #if os(iOS)
+                            XboxRow(id: "menu-advanced", title: advancedControls ? "Weitere Optionen ausblenden" : "Weitere Optionen", action: { advancedControls.toggle() }) {
+                                Image(systemName: advancedControls ? "chevron.up" : "chevron.down").foregroundStyle(Xbox.secondaryText)
+                            }
+                            if advancedControls { manualOptions }
+                            #else
+                            manualOptions
+                            #endif
                         }
-                        XboxChoiceRow(id: "menu-quality", title: session.target.kind == .home ? "Quality" : "Quality (next session)",
-                                      options: StreamQuality.allCases, label: \.label, selection: $settings.quality)
-                        XboxChoiceRow(id: "menu-scaling", title: "Scaling", options: ScalingMode.allCases, label: \.label, selection: $settings.scaling)
-                        XboxChoiceRow(id: "menu-upscaler", title: "Upscaler", options: Upscaler.allCases, label: \.label, selection: $settings.upscaler)
-                        XboxToggleRow(id: "menu-deband", title: "Debanding", isOn: $settings.deband)
-                        XboxChoiceRow(id: "menu-sharpness", title: "Sharpening", options: Array(0...10), label: { $0 == 0 ? "Off" : "\($0)" }, selection: $settings.sharpness)
-                        if settings.scaling == .fit || settings.spatialFill.isGenerated {
-                            XboxToggleRow(id: "menu-ambient", title: "Ambient bars", isOn: $settings.ambientBars)
-                        }
-                        XboxChoiceRow(id: "menu-spatialfill", title: "Spatial Fill (experimental)", options: SpatialFillMode.allCases, label: \.label, selection: $settings.spatialFill)
-                        if settings.spatialFill.isSmart {
-                            XboxChoiceRow(id: "menu-spatialfill-style", title: "Spatial Fill style", options: SpatialFillStyle.allCases, label: \.label, selection: $settings.spatialFillStyle)
-                        }
-                        if settings.spatialFill.isSmart || settings.spatialFill == .panoramic {
-                            XboxToggleRow(id: "menu-spatialfill-hud", title: "Keep the HUD's shape", isOn: $settings.spatialFillHUD)
-                        }
-                        if settings.spatialFill.isGenerated {
-                            XboxToggleRow(id: "menu-spatialfill-hud", title: "Keep the HUD out of the generated bars", isOn: $settings.spatialFillGeneratedHUD)
-                        }
-                        if settings.spatialFillCapture {
-                            XboxRow(id: "menu-capture", title: captureLabel, action: captureTestFrame) { Image(systemName: "camera").foregroundStyle(Xbox.secondaryText) }
-                        }
-                        XboxChoiceRow(id: "menu-framegen", title: "Frame generation (experimental)", options: FrameGeneration.allCases, label: \.label, selection: $settings.frameGeneration)
-                        XboxChoiceRow(id: "menu-edr", title: "HDR highlight expansion", options: EDRExpansion.allCases, label: \.label, selection: $settings.edrExpansion)
-                        XboxToggleRow(id: "menu-pacing", title: "Even out frame timing", disabled: settings.frameGeneration != .off, isOn: $settings.framePacing)
-                        XboxToggleRow(id: "menu-stats", title: "Stats overlay", isOn: $showStats)
-                        XboxToggleRow(id: "menu-framecounter", title: "Frame rate counter", isOn: $settings.frameCounter)
-                        if session.target.kind == .home {
-                            XboxToggleRow(id: "menu-onconsole", title: "Controller is paired to the console", isOn: $settings.controllerOnConsole)
-                        }
-                        if !passive {
-                            XboxChoiceRow(id: "menu-kbm", title: "Keyboard and mouse", options: KeyboardMouseMode.allCases, label: \.label, selection: $settings.keyboardMouse)
-                        }
-                        if !passive, settings.keyboardMouse == .mouseAim {
-                        XboxChoiceRow(id: "menu-mouseaim-sens", title: "Mouse aim sensitivity", options: Array(1...10), label: { "\($0)" }, selection: $settings.mouseAimSensitivity)
-                        XboxChoiceRow(id: "menu-mouseaim-curve", title: "Mouse aim fine movement", options: [0, 1, 2], label: { ["Linear", "Boosted", "Strong"][$0] }, selection: $settings.mouseAimCurve)
-                        XboxChoiceRow(id: "menu-mouseaim-vertical", title: "Mouse aim vertical speed", options: [50, 75, 100, 125, 150, 175, 200], label: { "\($0)%" }, selection: $settings.mouseAimVertical)
-                        XboxChoiceRow(id: "menu-mouseaim-aiming", title: "Mouse aim speed while aiming", options: [50, 60, 70, 80, 90, 100, 125, 150], label: { "\($0)%" }, selection: $settings.mouseAimAiming)
-                        }
-                        #if os(iOS)
-                        XboxChoiceRow(id: "menu-external-video", title: "TV-Ausgabe",
-                                      options: StreamVideoOutput.allCases, label: \.label, selection: $videoOutput)
-                        if videoOutput == .airPlay {
-                            Text("Am Fire TV zuerst den AirPlay-Empfänger öffnen. Dann am iPhone im Kontrollzentrum „Bildschirmsynchronisierung“ wählen. Für kabellos das HDMI-Kabel trennen.")
-                                .font(.caption)
-                                .foregroundStyle(Xbox.secondaryText)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        XboxToggleRow(id: "menu-touch", title: "On-screen controls", disabled: passive, isOn: $touchControls)
-                        #endif
-                        XboxRow(id: "menu-keyframe", title: "Request keyframe", action: { session.requestKeyframe() }) { Image(systemName: "arrow.clockwise").foregroundStyle(Xbox.secondaryText) }
-                        }
-                        XboxRow(id: "menu-disconnect", title: "Disconnect", action: { session.stop(); dismiss() }) { Image(systemName: "xmark.circle").foregroundStyle(Color(red: 1, green: 0.45, blue: 0.42)) }
+                        XboxRow(id: "menu-disconnect", title: "Verbindung trennen", action: { session.stop(); dismiss() }) { Image(systemName: "xmark.circle").foregroundStyle(Color(red: 1, green: 0.45, blue: 0.42)) }
                     }
                     .padding(.horizontal, 14).padding(.vertical, 8)
                 }
-                PadHints(hints: [(.a, "Change"), (.b, "Close")])
+                PadHints(hints: [(.a, "Ändern"), (.b, "Schließen")])
             }
-            .frame(maxWidth: 380)
+            .frame(maxWidth: 390)
             .background(Color(white: 0.08).opacity(0.94))
             .padScope("stream-menu", onBack: { isOpen = false })
         }

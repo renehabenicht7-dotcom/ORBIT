@@ -2,6 +2,7 @@ import SwiftUI
 
 enum HomeTab: String, CaseIterable {
     case consoles = "Consoles", cloud = "Cloud Gaming", settings = "Settings"
+    var title: String { switch self { case .consoles: "Konsolen"; case .cloud: "Cloud"; case .settings: "Einstellungen" } }
     var icon: String { switch self { case .consoles: "tv"; case .cloud: "cloud"; case .settings: "gearshape" } }
 }
 
@@ -38,7 +39,7 @@ struct RootView: View {
         // Signed out (or the sign-in expired): end that account's streams and drop its consoles and games.
         .onChange(of: auth.state) { old, new in
             guard old == .signedIn, new != .signedIn else { return }
-            _ = StreamSession.stopAllForTermination(reason: "Signed out.")
+            _ = StreamSession.stopAllForTermination(reason: "Abgemeldet.")
             library.clear()
         }
         #if os(iOS)
@@ -62,7 +63,7 @@ struct RootView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            PadHints(hints: [(.a, "Select"), (.lb, ""), (.rb, "Switch tab")])
+            PadHints(hints: [(.a, "Auswählen"), (.lb, ""), (.rb, "Bereich wechseln")])
         }
         #if os(iOS)
         .environment(\.startStream, StartStreamAction { streaming = $0 })
@@ -86,25 +87,30 @@ struct RootView: View {
 
     private var topBar: some View {
         HStack(spacing: sizeClass == .compact ? 4 : 10) {
-            Image(systemName: "gamecontroller.fill").font(.system(size: 24)).foregroundStyle(.white)
-                .padding(.trailing, sizeClass == .compact ? 4 : 10)
+            if sizeClass != .compact {
+                Image(systemName: "gamecontroller.fill").font(.system(size: 24)).foregroundStyle(.white)
+                    .padding(.trailing, 10)
+                    .accessibilityHidden(true)
+            }
             ForEach(HomeTab.allCases, id: \.self) { t in
                 PadButton(id: "tab-\(t.rawValue)", priority: -1, scale: 1.0) {
                     tab = t
                 } label: { _ in
                     VStack(spacing: 5) {
-                        Text(t.rawValue).font(.system(size: sizeClass == .compact ? 15 : 17, weight: tab == t ? .bold : .medium))
+                        Text(t.title).font(.system(size: sizeClass == .compact ? 15 : 17, weight: tab == t ? .bold : .medium))
                             .foregroundStyle(tab == t ? .white : Xbox.secondaryText)
-                            .lineLimit(1).fixedSize()
+                            .lineLimit(1).minimumScaleFactor(0.75)
                         Capsule().fill(tab == t ? Xbox.brightGreen : .clear).frame(height: 3)
                     }
-                    .padding(.horizontal, sizeClass == .compact ? 8 : 12).padding(.top, 8)
-                    .fixedSize()
+                    .padding(.horizontal, sizeClass == .compact ? 8 : 12)
+                    .frame(minHeight: 44)
+                    .frame(maxWidth: sizeClass == .compact ? .infinity : nil)
+                    .contentShape(Rectangle())
                 }
             }
             Spacer(minLength: 0)
             if sizeClass != .compact {
-                Label(auth.gamertag ?? "Signed in", systemImage: "person.crop.circle.fill")
+                Label(auth.gamertag ?? "Angemeldet", systemImage: "person.crop.circle.fill")
                     .font(.callout.weight(.medium)).foregroundStyle(Xbox.secondaryText).lineLimit(1)
             }
         }
@@ -133,13 +139,13 @@ struct LogView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
-                XboxButton(id: "log-back", title: "Back", systemImage: "chevron.left", prominent: false, action: onClose)
-                XboxButton(id: "log-reload", title: "Reload", systemImage: "arrow.clockwise", prominent: false) { lines = Log.shared.snapshot() }
+                XboxButton(id: "log-back", title: "Zurück", systemImage: "chevron.left", prominent: false, action: onClose)
+                XboxButton(id: "log-reload", title: "Neu laden", systemImage: "arrow.clockwise", prominent: false) { lines = Log.shared.snapshot() }
                 #if os(iOS)
                 ShareLink(item: Log.shared.logFileURL) { Label("Share", systemImage: "square.and.arrow.up") }
                     .padding(.leading, 6)
                 #else
-                XboxButton(id: "log-reveal", title: "Reveal in Finder", systemImage: "folder", prominent: false) { Platform.reveal(Log.shared.logFileURL) }
+                XboxButton(id: "log-reveal", title: "Im Finder anzeigen", systemImage: "folder", prominent: false) { Platform.reveal(Log.shared.logFileURL) }
                 #endif
                 Spacer()
             }

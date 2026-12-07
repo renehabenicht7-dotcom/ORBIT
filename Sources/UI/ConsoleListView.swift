@@ -9,23 +9,23 @@ struct ConsoleListView: View {
     var body: some View {
         PadScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                PageHeader(title: settings.gtaTVMode ? "GTA VI TV Mode" : "My consoles") {
-                    XboxButton(id: "consoles-refresh", title: "Refresh", systemImage: "arrow.clockwise", prominent: false) {
+                PageHeader(title: "Meine Xbox-Konsolen") {
+                    XboxButton(id: "consoles-refresh", title: "Aktualisieren", systemImage: "arrow.clockwise", prominent: false) {
                         Task { await library.loadConsoles(auth) }
                     }
                     .opacity(library.loadingConsoles ? 0.5 : 1)
                 }
                 if library.loadingConsoles && library.consoles.isEmpty {
-                    ProgressView("Finding consoles…").frame(maxWidth: .infinity).padding(60)
+                    ProgressView("Suche nach Xbox-Konsolen …").frame(maxWidth: .infinity).padding(60)
                 } else if let err = library.consolesError {
-                    ContentUnavailableView("Couldn't load consoles", systemImage: "exclamationmark.triangle", description: Text(err))
+                    ContentUnavailableView("Konsolen konnten nicht geladen werden", systemImage: "exclamationmark.triangle", description: Text(err))
                 } else if library.consoles.isEmpty {
-                    ContentUnavailableView("No consoles", systemImage: "tv.slash",
-                                           description: Text("Enable Remote Play on your Xbox: Settings → Devices & connections → Remote features."))
+                    ContentUnavailableView("Keine Konsole gefunden", systemImage: "tv.slash",
+                                           description: Text("Aktiviere auf der Xbox unter Einstellungen → Geräte und Verbindungen die Remotefunktionen."))
                 } else {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 270), spacing: 18, alignment: .top)], spacing: 18) {
                         ForEach(library.consoles) { c in
-                            ConsoleCard(console: c, playLabel: settings.gtaTVMode ? "Verbinden & spielen" : "Start Remote Play") { startStream(StreamTarget(kind: .home, id: c.id, name: c.name)) }
+                            ConsoleCard(console: c, playLabel: settings.gtaTVMode ? "Verbinden & spielen" : "Remote Play starten") { startStream(StreamTarget(kind: .home, id: c.id, name: c.name)) }
                         }
                     }
                 }
@@ -38,38 +38,33 @@ struct ConsoleListView: View {
 
 struct ConsoleCard: View {
     let console: XboxConsole
-    var playLabel = "Start Remote Play"
+    var playLabel = "Remote Play starten"
     let onPlay: () -> Void
 
     var body: some View {
         PadButton(id: "console-\(console.id)", priority: 1, action: onPlay) { focused in
-            VStack(alignment: .leading, spacing: 0) {
-                ZStack(alignment: .topTrailing) {
-                    LinearGradient(colors: [Xbox.green, Xbox.green.opacity(0.35)], startPoint: .topLeading, endPoint: .bottomTrailing)
-                    Image(systemName: "tv").font(.system(size: 56)).foregroundStyle(.white.opacity(0.9))
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    Text(console.powerLabel)
-                        .font(.caption.bold()).foregroundStyle(.white)
-                        .padding(.horizontal, 8).padding(.vertical, 3)
-                        .background(console.isOn ? Color.black.opacity(0.35) : Color.black.opacity(0.6), in: Capsule())
-                        .padding(10)
+            HStack(spacing: 12) {
+                Image(systemName: "tv")
+                    .font(.title2.weight(.semibold))
+                    .foregroundStyle(Xbox.brightGreen)
+                    .frame(width: 44, height: 44)
+                    .background(Xbox.green.opacity(0.24), in: RoundedRectangle(cornerRadius: 12))
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(console.name).font(.headline).foregroundStyle(.white).lineLimit(1)
+                    Text("\(console.typeLabel) · \(germanOption(console.powerLabel))")
+                        .font(.caption).foregroundStyle(Xbox.secondaryText)
+                    Text(playLabel).font(.caption.weight(.semibold)).foregroundStyle(Xbox.brightGreen)
                 }
-                .frame(height: 130)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(console.name).font(.title3.bold()).foregroundStyle(.white).lineLimit(1)
-                    Text(console.typeLabel).font(.callout).foregroundStyle(Xbox.secondaryText)
-                    HStack(spacing: 6) {
-                        Image(systemName: "play.fill")
-                        Text(playLabel).fontWeight(.semibold)
-                    }
-                    .font(.callout).foregroundStyle(focused ? Xbox.brightGreen : .white)
-                    .padding(.top, 6)
-                }
-                .padding(14)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(focused ? Xbox.surfaceRaised : Xbox.surface)
+                Spacer(minLength: 4)
+                Image(systemName: "play.fill")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(Xbox.brightGreen)
+                    .accessibilityHidden(true)
             }
-            .clipShape(RoundedRectangle(cornerRadius: Xbox.corner))
+            .padding(14)
+            .frame(maxWidth: .infinity, minHeight: 76, alignment: .leading)
+            .background(focused ? Xbox.surfaceRaised : Xbox.surface, in: RoundedRectangle(cornerRadius: Xbox.corner))
         }
     }
 }

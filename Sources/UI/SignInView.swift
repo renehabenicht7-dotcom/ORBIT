@@ -4,9 +4,9 @@ struct SignInView: View {
     @EnvironmentObject var auth: AuthManager
     #if os(iOS)
     @State private var verificationPage: IdentifiedURL?
-    private let subtitle = "Native Xbox Remote Play and Cloud Gaming for iPhone"
+    private let subtitle = "Von deiner Xbox oder aus der Cloud aufs iPhone streamen."
     #else
-    private let subtitle = "Native Xbox Remote Play and Cloud Gaming for macOS"
+    private let subtitle = "Von deiner Xbox oder aus der Cloud auf den Mac streamen."
     #endif
 
     var body: some View {
@@ -17,27 +17,27 @@ struct SignInView: View {
 
             switch auth.state {
             case .checking, .signingIn:
-                ProgressView("Signing in…")
+                ProgressView("Anmeldung läuft …")
             case .awaitingCode(let code, let url):
                 VStack(spacing: 12) {
-                    Text("The sign-in page opens with this code already filled in.\nIf it doesn't, go to \(url) and enter it:")
+                    Text("Der Code wird auf der Anmeldeseite automatisch eingetragen.\nFalls nicht, öffne \(url) und gib ihn dort ein:")
                         .font(.headline).multilineTextAlignment(.center).foregroundStyle(.white)
                     Text(code).font(.system(size: 40, weight: .bold, design: .monospaced)).textSelection(.enabled).foregroundStyle(Xbox.brightGreen)
                         .minimumScaleFactor(0.5).lineLimit(1)
                     HStack {
-                        XboxButton(id: "signin-open", title: "Open Sign-in Page Again") { openVerification(code: code, url: url) }
-                        XboxButton(id: "signin-cancel", title: "Cancel", prominent: false) { auth.cancelSignIn() }
+                        XboxButton(id: "signin-open", title: "Anmeldeseite erneut öffnen") { openVerification(code: code, url: url) }
+                        XboxButton(id: "signin-cancel", title: "Abbrechen", prominent: false) { auth.cancelSignIn() }
                     }
                     ProgressView().controlSize(.small)
-                    Text("Waiting for you to finish signing in…").font(.caption).foregroundStyle(Xbox.secondaryText)
+                    Text("Warte auf den Abschluss deiner Anmeldung …").font(.caption).foregroundStyle(Xbox.secondaryText)
                 }
             case .failed(let msg):
                 Text(msg).foregroundStyle(.red).multilineTextAlignment(.center).frame(maxWidth: 460)
-                if auth.canRetry { XboxButton(id: "signin-tryagain", title: "Try again") { auth.retry() } }
-                XboxButton(id: "signin-retry", title: "Sign in with Microsoft") { auth.startSignIn() }
+                if auth.canRetry { XboxButton(id: "signin-tryagain", title: "Erneut versuchen") { auth.retry() } }
+                XboxButton(id: "signin-retry", title: "Mit Microsoft anmelden") { auth.startSignIn() }
             default:
-                XboxButton(id: "signin-start", title: "Sign in with Microsoft") { auth.startSignIn() }
-                Text("Uses the Microsoft device-code sign-in (same as Greenlight). Tokens are stored in your Keychain.")
+                XboxButton(id: "signin-start", title: "Mit Microsoft anmelden") { auth.startSignIn() }
+                Text("Anmeldung per Microsoft-Gerätecode. Die Zugangsdaten der Sitzung bleiben im Schlüsselbund.")
                     .font(.caption).foregroundStyle(Xbox.secondaryText).multilineTextAlignment(.center)
             }
         }

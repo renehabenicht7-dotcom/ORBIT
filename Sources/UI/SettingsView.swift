@@ -9,6 +9,9 @@ struct SettingsView: View {
     @EnvironmentObject var settings: AppSettings
     @EnvironmentObject var auth: AuthManager
     @State private var showExpert = false
+    #if os(iOS)
+    @AppStorage("turbo.videoOutput") private var videoOutput: StreamVideoOutput = .automatic
+    #endif
     @State private var showLog = false
     @State private var showLicenses = false
     #if os(iOS)
@@ -49,17 +52,24 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: 10) {
                 #if os(iOS)
                 PageHeader(title: "Einstellungen") { EmptyView() }
-                Text(settings.gtaTVMode ? "GTA-TV-Modus aktiv" : "Standardprofil aktiv")
+                Label(settings.gtaTVMode ? "GTA-TV-Modus aktiv" : "Standardprofil aktiv",
+                      systemImage: settings.gtaTVMode ? "gamecontroller" : "tv")
                     .font(.headline)
-                Text("USB-C / HDMI oder AirPlay wählst du im Spiel unter „TV-Ausgabe“. Bild, Verbindung und Controller-Einstellungen bleiben hier unverändert.")
-                    .foregroundStyle(Xbox.secondaryText)
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Xbox.surface, in: RoundedRectangle(cornerRadius: Xbox.corner))
+                XboxChoiceRow(id: "settings-tv-output", title: "TV-Ausgabe",
+                              detail: videoOutput == .airPlay
+                                  ? "Den Empfänger am Fire TV öffnen und am iPhone unter „Bildschirmsynchronisierung“ wählen."
+                                  : "Die Ausgabe kannst du auch während des Spiels umstellen.",
+                              options: StreamVideoOutput.allCases, label: \.label, selection: $videoOutput)
                 #else
-                PageHeader(title: "GTA VI TV Mode") { EmptyView() }
+                PageHeader(title: "GTA-VI-TV-Modus") { EmptyView() }
                 Text("Bild, Zwischenbilder und TV-Ausgabe werden automatisch angepasst.")
                     .foregroundStyle(Xbox.secondaryText)
-                XboxToggleRow(id: "toggle-gta-auto", title: "GTA VI TV Mode", detail: "Aus stellt die gewohnte Ansicht wieder her. Deine bisherigen Einstellungen bleiben erhalten.", isOn: $settings.gtaTVMode)
+                XboxToggleRow(id: "toggle-gta-auto", title: "GTA-VI-TV-Modus", detail: "Aus stellt die gewohnte Ansicht wieder her. Deine bisherigen Einstellungen bleiben erhalten.", isOn: $settings.gtaTVMode)
                 #endif
-                XboxRow(id: "gta-expert", title: "Erweiterte Einstellungen", detail: "Nur öffnen, wenn du Bild oder Verbindung gezielt ändern willst.", action: { showExpert = true }) {
+                XboxRow(id: "gta-expert", title: "Erweiterte Einstellungen", detail: "Optional für Bild, Verbindung und Steuerung.", action: { showExpert = true }) {
                     Image(systemName: "chevron.right").foregroundStyle(Xbox.secondaryText)
                 }
             }
@@ -70,31 +80,31 @@ struct SettingsView: View {
     private var list: some View {
         PadScrollView {
             VStack(alignment: .leading, spacing: 6) {
-                PageHeader(title: "Settings") { EmptyView() }
+                PageHeader(title: "Einstellungen") { EmptyView() }
                 #if os(iOS)
                 XboxRow(id: "expert-back", title: "Zurück zur einfachen Ansicht", action: { showExpert = false }) {
                     Image(systemName: "chevron.left").foregroundStyle(Xbox.secondaryText)
                 }
                 #endif
 
-                XboxSection(title: "Account") {
-                    XboxRow(id: "set-account", title: auth.gamertag ?? "Signed in", detail: "Refresh the Xbox tokens", action: { Task { await auth.refreshAll() } }) {
+                XboxSection(title: "Konto") {
+                    XboxRow(id: "set-account", title: auth.gamertag ?? "Angemeldet", detail: "Xbox-Anmeldung aktualisieren", action: { Task { await auth.refreshAll() } }) {
                         Image(systemName: "arrow.clockwise").foregroundStyle(Xbox.secondaryText)
                     }
-                    XboxRow(id: "set-signout", title: "Sign out", action: { auth.signOut() }) {
+                    XboxRow(id: "set-signout", title: "Abmelden", action: { auth.signOut() }) {
                         Image(systemName: "rectangle.portrait.and.arrow.right").foregroundStyle(Color(red: 1, green: 0.45, blue: 0.42))
                     }
                 }
 
-                XboxSection(title: "Stream") {
-                    XboxChoiceRow(id: "set-quality", title: "Quality",
-                                  detail: "Remote Play asks the console for this resolution (1440p is its maximum, about 17–28 Mbps; 1080p HQ about 12, 1080p about 9, 720p about 2). 720p HQ is 720p with more bitrate, and the tier the VideoToolbox ML upscaler can take to 1080p: it accepts sources up to 1280 px wide. Cloud gaming picks the server profile, which tops out at 1080p HQ; 720p HQ uses the 720p profile there.",
-                                  options: StreamQuality.allCases, label: \.label, selection: $settings.quality)
-                    XboxToggleRow(id: "set-hold", title: "Remote Play: ask again when the console lowers the resolution",
-                                  detail: "The console drops to a lower resolution on its own. This asks it for the Quality setting again after 5 seconds below it, up to three times.",
+                XboxSection(title: "Übertragung") {
+                    XboxChoiceRow(id: "set-quality", title: "Videoqualität",
+                                  detail: "Maximal 1440p bei Remote Play; Cloud Gaming nutzt das Serverprofil (bis 1080p HQ). Bei Aussetzern eine niedrigere Stufe testen.",
+                                  options: StreamQuality.allCases, label: { germanOption($0.label) }, selection: $settings.quality)
+                    XboxToggleRow(id: "set-hold", title: "Gewählte Auflösung erneut anfragen",
+                                  detail: "Fragt nach fünf Sekunden unter der Zielauflösung erneut an, höchstens dreimal.",
                                   isOn: $settings.holdResolution)
                     HStack {
-                        Text("Game language").font(.body.weight(.medium)).foregroundStyle(.white)
+                        Text("Sprache des Spielstreams").font(.body.weight(.medium)).foregroundStyle(.white)
                         Spacer()
                         TextField("en-US", text: $settings.locale).textFieldStyle(.plain).multilineTextAlignment(.trailing)
                             .foregroundStyle(Xbox.brightGreen).frame(maxWidth: 140).autocorrectionDisabled()
@@ -103,148 +113,148 @@ struct SettingsView: View {
                     .background(Xbox.surface, in: RoundedRectangle(cornerRadius: Xbox.corner))
                 }
 
-                XboxSection(title: "Display") {
-                    XboxChoiceRow(id: "set-scaling", title: "Scaling", options: ScalingMode.allCases, label: \.label, selection: $settings.scaling)
-                    XboxChoiceRow(id: "set-upscaler", title: "Upscaler",
-                                  detail: "VideoToolbox ML uses Apple's low-latency super-resolution model. It only accepts sources up to 1280 px wide (so it upgrades 720p to 1080p); larger streams fall back to MetalFX automatically.",
-                                  options: Upscaler.allCases, label: \.label, selection: $settings.upscaler)
+                XboxSection(title: "Bild") {
+                    XboxChoiceRow(id: "set-scaling", title: "Bildformat", options: ScalingMode.allCases, label: { germanOption($0.label) }, selection: $settings.scaling)
+                    XboxChoiceRow(id: "set-upscaler", title: "Hochskalierung",
+                                  detail: "Apples VideoToolbox-Modell kann Quellen bis 1280 Pixel Breite hochskalieren. Bei größeren Quellen übernimmt MetalFX.",
+                                  options: Upscaler.allCases, label: { germanOption($0.label) }, selection: $settings.upscaler)
                     if settings.upscaler != .off {
-                    XboxToggleRow(id: "set-protectfps", title: "Lower the upscaler when the device is hot or slow",
-                                  detail: "Steps the upscaler down (VideoToolbox ML, then MetalFX, then off) while the device is hot or drawing a frame takes the GPU more than about 60% of the frame's time, and back up once it has been well for a while. The stats overlay shows when it is holding the upscaler back.",
+                    XboxToggleRow(id: "set-protectfps", title: "Hochskalierung bei Wärme oder hoher Last reduzieren",
+                                  detail: "Reduziert die Hochskalierung bei Hitze oder hoher GPU-Last und hebt sie erst bei stabiler Leistung wieder an.",
                                   isOn: $settings.protectFrameRate)
                     }
-                    XboxToggleRow(id: "set-deband", title: "Debanding",
-                                  detail: "Smooths the visible steps 8-bit video leaves in skies, fog and dark gradients. Edges and texture are left alone.",
+                    XboxToggleRow(id: "set-deband", title: "Farbverläufe glätten",
+                                  detail: "Glättet sichtbare Farbstufen in Himmel, Nebel oder dunklen Bereichen, ohne Kanten gezielt zu verändern.",
                                   isOn: $settings.deband)
-                    XboxChoiceRow(id: "set-sharpness", title: "Sharpening",
-                                  detail: "Brings back fine detail the video compression and upscaling soften. It adapts to the picture: edges that are already crisp are left alone, so there are no halos. Lower it if compression noise becomes visible.",
-                                  options: Array(0...10), label: { $0 == 0 ? "Off" : "\($0)" }, selection: $settings.sharpness)
+                    XboxChoiceRow(id: "set-sharpness", title: "Schärfe",
+                                  detail: "Betont feine Details. Bei sichtbarem Kompressionsrauschen schwächer einstellen.",
+                                  options: Array(0...10), label: { $0 == 0 ? "Aus" : "\($0)" }, selection: $settings.sharpness)
                     if settings.sharpness > 0 || settings.deband {
-                    XboxToggleRow(id: "set-adaptivesharp", title: "Sharpen less while the stream is blocky",
-                                  detail: "When the stream is short of bitrate, sharpening brings out its blocks and ringing. This eases the sharpening off (never fully) and strengthens the debanding while the picture is heavily compressed, and restores both when it is clean again. It goes by the quantiser the decoder reports; with a decoder that reports none it does nothing.",
+                    XboxToggleRow(id: "set-adaptivesharp", title: "Bei Bildartefakten weniger nachschärfen",
+                                  detail: "Verringert bei starken Kompressionsartefakten die Schärfung und glättet Farbverläufe stärker.",
                                   isOn: $settings.adaptiveSharpening)
                     }
-                    XboxToggleRow(id: "set-chroma", title: "Sharper colour edges",
-                                  detail: "The video carries colour at half the resolution of brightness. This rebuilds colour edges along the brightness edges, so red text and saturated outlines don't smear. Off: plain interpolation.",
+                    XboxToggleRow(id: "set-chroma", title: "Schärfere Farbkanten",
+                                  detail: "Verringert verschmierte Farbkanten, etwa bei roter Schrift. Aus nutzt die normale Interpolation.",
                                   isOn: $settings.chromaUpsampling)
                     if settings.scaling == .fit || settings.spatialFill.isGenerated {
-                    XboxToggleRow(id: "set-ambient", title: "Ambient bars",
-                                  detail: "Fills the black bars with a soft glow in the colours of the picture's edge, fading to black away from it.",
+                    XboxToggleRow(id: "set-ambient", title: "Leuchtende Bildränder",
+                                  detail: "Füllt schwarze Balken mit einem sanften Farbverlauf aus dem Bildrand.",
                                   isOn: $settings.ambientBars)
                     }
-                    XboxChoiceRow(id: "set-edr", title: "HDR highlight expansion",
-                                  detail: "The console only sends SDR. This stretches the brightest parts of the picture into the display's HDR headroom. It is an estimate, not real HDR: white menus and subtitles get brighter too.",
-                                  options: EDRExpansion.allCases, label: \.label, selection: $settings.edrExpansion)
-                    XboxToggleRow(id: "set-pacing", title: "Even out frame timing (adds about 8 ms)",
-                                  detail: "Frames arrive from the network unevenly, which shows as judder in steady camera movement. This holds each frame for about half a frame (8 ms at 60 fps) and shows them at an even rhythm. Off, each frame is shown the moment it is decoded. The stats overlay shows the result under pacing. Not used while frame generation is on, which times the frames itself.",
+                    XboxChoiceRow(id: "set-edr", title: "Helle Bildbereiche verstärken (HDR)",
+                                  detail: "Verstärkt Highlights im SDR-Stream. Das ist kein natives HDR und kann auch Menüs und Untertitel aufhellen.",
+                                  options: EDRExpansion.allCases, label: { germanOption($0.label) }, selection: $settings.edrExpansion)
+                    XboxToggleRow(id: "set-pacing", title: "Bildrhythmus glätten (etwa 8 ms zusätzlich)",
+                                  detail: "Puffert ungefähr ein halbes Bild für gleichmäßigere Bewegung. Mit Zwischenbildern nicht verfügbar.",
                                   disabled: settings.frameGeneration != .off, isOn: $settings.framePacing)
                     #if os(macOS)
-                    XboxToggleRow(id: "set-fullscreen", title: "Start streams in full screen", isOn: $settings.startFullscreen)
-                    XboxChoiceRow(id: "set-controlshide", title: "Hide the controls over the stream",
-                                  detail: "The bar of buttons over the picture (and the window's close, minimise and zoom buttons) fades out when the mouse hasn't moved for this long, and comes back when it moves. It stays while the pointer is on it and while the options are open.",
-                                  options: [0, 2, 3, 5, 10], label: { $0 == 0 ? "Never" : "After \($0) seconds" }, selection: $settings.controlsHideAfter)
+                    XboxToggleRow(id: "set-fullscreen", title: "Streams im Vollbild starten", isOn: $settings.startFullscreen)
+                    XboxChoiceRow(id: "set-controlshide", title: "Stream-Bedienelemente ausblenden",
+                                  detail: "Blendet die Werkzeugleiste nach der gewählten Zeit ohne Mausbewegung aus.",
+                                  options: [0, 2, 3, 5, 10], label: { $0 == 0 ? "Nie" : "Nach \($0) Sekunden" }, selection: $settings.controlsHideAfter)
                     #endif
-                    XboxToggleRow(id: "set-stats", title: "Show the stats overlay when a stream starts", isOn: $settings.showStats)
-                    XboxToggleRow(id: "set-framecounter", title: "Show the frame rate counter",
-                                  detail: "Small, at the top right of the stream: the game's new pictures a second (repeated ones not counted), and the frames a second with those frame generation added. Both count only what the display reports having shown.",
+                    XboxToggleRow(id: "set-stats", title: "Statistik beim Streamstart einblenden", isOn: $settings.showStats)
+                    XboxToggleRow(id: "set-framecounter", title: "Bildrate einblenden",
+                                  detail: "Zeigt Originalbilder und die ausgegebene Bildrate mit Zwischenbildern getrennt an.",
                                   isOn: $settings.frameCounter)
                 }
 
-                XboxSection(title: "Input") {
-                    XboxToggleRow(id: "set-onconsole", title: "Controller is paired to the console",
-                                  detail: "For Remote Play near the console: play with a controller connected to the Xbox itself, with this app as the screen only. The app sends the game no input, so controllers connected to this device, the keyboard, the mouse and on-screen controls do nothing in the game. Cloud streams are not affected.",
+                XboxSection(title: "Steuerung") {
+                    XboxToggleRow(id: "set-onconsole", title: "Controller direkt an der Xbox",
+                                  detail: "Die App zeigt nur das Bild. Gespielt wird mit dem Controller an der Xbox. Gilt nicht für Cloud Gaming.",
                                   isOn: $settings.controllerOnConsole)
                     #if os(iOS)
-                    XboxToggleRow(id: "set-touch", title: "On-screen controls when no controller is connected", isOn: $settings.touchControls)
-                    XboxToggleRow(id: "set-touchhaptics", title: "Tap feedback on on-screen buttons", isOn: $settings.touchHaptics)
-                    XboxRow(id: "set-trytouch", title: "Try on-screen controls", action: { tryingTouchControls = true }) {
+                    XboxToggleRow(id: "set-touch", title: "Touch-Steuerung ohne verbundenen Controller", isOn: $settings.touchControls)
+                    XboxToggleRow(id: "set-touchhaptics", title: "Haptisches Feedback bei Touch-Eingaben", isOn: $settings.touchHaptics)
+                    XboxRow(id: "set-trytouch", title: "Touch-Steuerung ausprobieren", action: { tryingTouchControls = true }) {
                         Image(systemName: "chevron.right").foregroundStyle(Xbox.secondaryText)
                     }
                     .fullScreenCover(isPresented: $tryingTouchControls) { TouchGamepadTestView() }
                     #endif
-                    XboxChoiceRow(id: "set-kbm", title: "Keyboard and mouse", detail: keyboardMouseDetail,
-                                  options: KeyboardMouseMode.allCases, label: \.label, selection: $settings.keyboardMouse)
+                    XboxChoiceRow(id: "set-kbm", title: "Tastatur und Maus", detail: keyboardMouseDetail,
+                                  options: KeyboardMouseMode.allCases, label: { germanOption($0.label) }, selection: $settings.keyboardMouse)
                     if settings.keyboardMouse == .mouseAim {
-                    XboxChoiceRow(id: "set-mouseaim-sens", title: "Mouse aim sensitivity",
+                    XboxChoiceRow(id: "set-mouseaim-sens", title: "Mausempfindlichkeit",
                                   options: Array(1...10), label: { "\($0)" }, selection: $settings.mouseAimSensitivity)
-                    XboxChoiceRow(id: "set-mouseaim-curve", title: "Mouse aim fine movement",
-                                  detail: "Boost small, slow movements if precise aiming feels sluggish while big swipes are fine.",
-                                  options: [0, 1, 2], label: { ["Linear", "Boosted", "Strong"][$0] }, selection: $settings.mouseAimCurve)
-                    XboxChoiceRow(id: "set-mouseaim-dz", title: "Mouse aim dead zone compensation",
-                                  detail: "How much of the stick's travel the game ignores. Raise it if slow mouse movement does nothing; lower it if the camera jumps or keeps drifting.",
+                    XboxChoiceRow(id: "set-mouseaim-curve", title: "Feine Mausbewegungen",
+                                  detail: "Verstärkt kleine Bewegungen, wenn sich präzises Zielen zu träge anfühlt.",
+                                  options: [0, 1, 2], label: { ["Linear", "Verstärkt", "Stark"][$0] }, selection: $settings.mouseAimCurve)
+                    XboxChoiceRow(id: "set-mouseaim-dz", title: "Totzone beim Zielen mit der Maus",
+                                  detail: "Höher einstellen, wenn kleine Mausbewegungen nichts bewirken; niedriger, wenn die Kamera springt oder driftet.",
                                   options: Array(stride(from: 0, through: 30, by: 5)), label: { "\($0)%" }, selection: $settings.mouseAimDeadZone)
-                    XboxChoiceRow(id: "set-mouseaim-vertical", title: "Mouse aim vertical speed",
-                                  detail: "Up and down against left and right. Most games turn the camera more slowly vertically; raise it until a circle with the mouse is a circle on screen.",
+                    XboxChoiceRow(id: "set-mouseaim-vertical", title: "Vertikale Mausgeschwindigkeit",
+                                  detail: "Regelt Bewegungen nach oben und unten unabhängig von der horizontalen Mausgeschwindigkeit.",
                                   options: [50, 75, 100, 125, 150, 175, 200], label: { "\($0)%" }, selection: $settings.mouseAimVertical)
-                    XboxChoiceRow(id: "set-mouseaim-aiming", title: "Mouse aim speed while aiming",
-                                  detail: "Applies while the right mouse button (LT) is held. Lower it for steadier aim down sights; raise it if the game slows the camera a lot when aiming.",
+                    XboxChoiceRow(id: "set-mouseaim-aiming", title: "Mausgeschwindigkeit beim Zielen",
+                                  detail: "Gilt beim Halten der rechten Maustaste (LT).",
                                   options: [50, 60, 70, 80, 90, 100, 125, 150], label: { "\($0)%" }, selection: $settings.mouseAimAiming)
-                    XboxToggleRow(id: "set-mouseaim-carry", title: "Mouse aim finishes fast flicks",
-                                  detail: "A flick faster than the game can turn keeps the camera turning for up to a tenth of a second after the mouse slows, so it lands about where a slower one would.",
+                    XboxToggleRow(id: "set-mouseaim-carry", title: "Schnelle Mausbewegungen ausgleichen",
+                                  detail: "Gleicht sehr schnelle Bewegungen für bis zu eine Zehntelsekunde aus.",
                                   isOn: $settings.mouseAimCarry)
                     }
-                    XboxToggleRow(id: "set-vibration", title: "Vibrate when the game rumbles",
+                    XboxToggleRow(id: "set-vibration", title: "Bei Spielvibrationen vibrieren",
                                   detail: vibrationDetail, isOn: $settings.vibration)
                 }
 
-                XboxSection(title: "Network") {
-                    XboxToggleRow(id: "set-consoleice", title: "Connect straight to the console on your network",
-                                  detail: "Remote Play: adds the console's own address to the ones the connection tries, so on the same network the stream goes directly to it instead of through a relay.",
+                XboxSection(title: "Verbindung") {
+                    XboxToggleRow(id: "set-consoleice", title: "Direktverbindung zur Xbox versuchen",
+                                  detail: "Probiert bei Remote Play zusätzlich die Netzwerkadresse der Xbox. Ein anderer Verbindungsweg bleibt möglich.",
                                   isOn: $settings.consoleAddressCandidate)
-                    regionRow("set-region-home", "Remote Play region", token: auth.xhome, selection: $settings.xhomeRegionOverride)
-                    regionRow("set-region-cloud", "Cloud region", token: auth.xcloud, selection: $settings.xcloudRegionOverride)
+                    regionRow("set-region-home", "Region für Remote Play", token: auth.xhome, selection: $settings.xhomeRegionOverride)
+                    regionRow("set-region-cloud", "Cloud-Region", token: auth.xcloud, selection: $settings.xcloudRegionOverride)
                     #if os(macOS)
-                    XboxToggleRow(id: "set-awdl", title: "Turn off AWDL while streaming",
-                                  detail: "AirDrop, AirPlay and Handoff make the Wi-Fi radio leave your network's channel at regular intervals, which a stream on Wi-Fi sees as latency spikes. This keeps them off for as long as a stream runs and brings them back afterwards. It needs the helper below turned on.",
+                    XboxToggleRow(id: "set-awdl", title: "AWDL beim Streamen deaktivieren",
+                                  detail: "Pausiert AirDrop, AirPlay und Handoff während des Streams. Nur mit dem macOS-Helfer verfügbar.",
                                   disabled: awdlHelper == nil, isOn: $settings.awdlOffWhileStreaming)
                     awdlHelperRow
                     #endif
                 }
 
-                XboxSection(title: "Experimental: Diagnostics") {
-                    XboxToggleRow(id: "set-diag", title: "Record diagnostics for each stream",
-                                  detail: "Writes HTTP calls (tokens stripped), SDP offer/answer, data-channel messages, getStats every second and sampled decoded-frame formats to diagnostics/<timestamp>/.",
+                XboxSection(title: "Erweitert: Diagnose") {
+                    XboxToggleRow(id: "set-diag", title: "Diagnose für jeden Stream aufzeichnen",
+                                  detail: "Speichert technische Verbindungs- und Bilddaten lokal. Teile sie nur bewusst.",
                                   isOn: $settings.diagnosticsEnabled)
-                    XboxToggleRow(id: "set-diagoverlay", title: "Show diagnostics overlay", disabled: !settings.diagnosticsEnabled, isOn: $settings.diagnosticsOverlay)
-                    XboxRow(id: "set-diagfolder", title: "Show diagnostics folder", action: {
+                    XboxToggleRow(id: "set-diagoverlay", title: "Diagnose einblenden", disabled: !settings.diagnosticsEnabled, isOn: $settings.diagnosticsOverlay)
+                    XboxRow(id: "set-diagfolder", title: "Diagnoseordner öffnen", action: {
                         let url = DiagnosticsRecorder.rootURL
                         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
                         Platform.reveal(url)
                     }) { Image(systemName: "folder").foregroundStyle(Xbox.secondaryText) }
-                    XboxChoiceRow(id: "set-codec", title: "Preferred video codec", options: VideoCodecPreference.allCases, label: \.label, selection: $settings.codecPreference)
-                    XboxToggleRow(id: "set-codeconly", title: "Offer only the preferred codec (no H.264 fallback)",
-                                  detail: "Without fallback the console may refuse the session or send video the app can't decode.",
+                    XboxChoiceRow(id: "set-codec", title: "Bevorzugter Videocodec", options: VideoCodecPreference.allCases, label: { germanOption($0.label) }, selection: $settings.codecPreference)
+                    XboxToggleRow(id: "set-codeconly", title: "Nur bevorzugten Codec anbieten (kein H.264-Ersatz)",
+                                  detail: "Ohne H.264-Ersatz kann der Streamstart scheitern.",
                                   isOn: $settings.codecOnlyPreferred)
-                    XboxChoiceRow(id: "set-profile", title: "Client profile (os.name)", options: ClientProfile.allCases, label: \.label, selection: $settings.clientProfile)
-                    XboxChoiceRow(id: "set-sdk", title: "Client identity", options: SDKProfile.allCases, label: \.label, selection: $settings.sdkProfile)
-                    XboxChoiceRow(id: "set-bitrate", title: "Video bitrate ceiling (b=AS)",
+                    XboxChoiceRow(id: "set-profile", title: "Clientprofil (os.name)", options: ClientProfile.allCases, label: { germanOption($0.label) }, selection: $settings.clientProfile)
+                    XboxChoiceRow(id: "set-sdk", title: "Clientkennung", options: SDKProfile.allCases, label: { germanOption($0.label) }, selection: $settings.sdkProfile)
+                    XboxChoiceRow(id: "set-bitrate", title: "Obergrenze der Videobitrate",
                                   options: [0] + [5, 10, 15, 20, 25, 30, 40, 50, 60, 80, 100].map { $0 * 1000 },
-                                  label: { $0 == 0 ? "None (server default)" : "\($0 / 1000) Mbps" }, selection: $settings.maxVideoBitrateKbps)
-                    XboxToggleRow(id: "set-1610", title: "Ask for a 16:10 picture",
-                                  detail: "Asks the server for the 16:10 size of the Quality setting (1280×800, 1920×1200 or 2560×1600) instead of 16:9. The size it actually sends is in the stats overlay. Not used while a reported display size is chosen below.",
+                                  label: { $0 == 0 ? "Keine (Serverstandard)" : "\($0 / 1000) Mbit/s" }, selection: $settings.maxVideoBitrateKbps)
+                    XboxToggleRow(id: "set-1610", title: "Bild im Format 16:10 anfragen",
+                                  detail: "Fragt 16:10 statt 16:9 an. Die tatsächliche Größe steht in der Statistik.",
                                   disabled: settings.reportedDisplaySize != .auto, isOn: $settings.request1610)
-                    XboxChoiceRow(id: "set-display", title: "Reported display size",
-                                  detail: "Sent in X-MS-Device-Info displayInfo and dimensionschanged. Now: \(settings.osName), \(settings.requestedSize.width)×\(settings.requestedSize.height).",
-                                  options: ReportedDisplaySize.allCases, label: \.label, selection: $settings.reportedDisplaySize)
+                    XboxChoiceRow(id: "set-display", title: "Gemeldete Bildschirmgröße",
+                                  detail: "Gemeldet werden: \(settings.osName), \(settings.requestedSize.width)×\(settings.requestedSize.height).",
+                                  options: ReportedDisplaySize.allCases, label: { germanOption($0.label) }, selection: $settings.reportedDisplaySize)
                 }
 
-                XboxSection(title: "Experimental: Transport") {
-                    XboxToggleRow(id: "set-rtx", title: "Offer retransmission (RTX)",
-                                  detail: "Offers a retransmission stream for video, so a lost packet can be resent instead of costing a keyframe. Untested against a console: it only does anything if the console accepts it. Applies from the next stream.",
+                XboxSection(title: "Experimentell: Datenübertragung") {
+                    XboxToggleRow(id: "set-rtx", title: "Erneutes Senden ermöglichen (RTX)",
+                                  detail: "Kann verlorene Videopakete erneut anfordern, falls die Xbox mitmacht. Experimentell; ab dem nächsten Stream.",
                                   isOn: $settings.offerRTX)
-                    XboxToggleRow(id: "set-playout", title: "Low-latency playout",
-                                  detail: "Decodes and shows each frame as soon as it is complete instead of holding it to even out network jitter. Lower latency, more uneven motion on a jittery network. Untested against a console. Applies from the next stream.",
+                    XboxToggleRow(id: "set-playout", title: "Wiedergabe mit niedriger Latenz",
+                                  detail: "Weniger Puffer kann Latenz sparen, bei schwankendem WLAN aber Ruckler verstärken. Experimentell; ab dem nächsten Stream.",
                                   isOn: $settings.lowLatencyPlayout)
-                    XboxToggleRow(id: "set-audiocatchup", title: "Faster audio catch-up",
-                                  detail: "Lets audio speed up more readily to shed delay after a network hiccup, at the cost of more audible time-stretching. Untested against a console. Applies from the next stream.",
+                    XboxToggleRow(id: "set-audiocatchup", title: "Ton nach Aussetzern schneller aufholen",
+                                  detail: "Der Ton kann nach einem Aussetzer schneller aufholen, dabei aber kurzfristig anders klingen. Experimentell.",
                                   isOn: $settings.fastAudioCatchUp)
-                    XboxToggleRow(id: "set-framefeedback", title: "Report frame timing to the server",
-                                  detail: "Sends the timing of every displayed frame on the input channel, as the official web client does. Untested against a console: whether it changes what the console sends is unknown. Applies from the next stream.",
+                    XboxToggleRow(id: "set-framefeedback", title: "Bildzeitpunkte an den Server melden",
+                                  detail: "Meldet gezeigte Bilder an den Server. Die Wirkung auf der Xbox ist nicht bestätigt.",
                                   isOn: $settings.frameTimingFeedback)
                 }
 
-                XboxSection(title: "Turbo & frame generation") {
-                    XboxToggleRow(id: "set-gta-auto", title: "GTA VI TV Mode", detail: "Die Automatik verwendet für Remote Play eigene Regeln und lässt deine Experteneinstellungen unverändert.", isOn: $settings.gtaTVMode)
+                XboxSection(title: "Turbo und Zwischenbilder") {
+                    XboxToggleRow(id: "set-gta-auto", title: "GTA-VI-TV-Modus", detail: "Die Automatik verwendet für Remote Play eigene Regeln und lässt deine Experteneinstellungen unverändert.", isOn: $settings.gtaTVMode)
                     #if os(macOS)
                     if settings.gtaTVMode {
                         XboxRow(id: "expert-back", title: "Zurück zur einfachen Ansicht", action: { showExpert = false }) {
@@ -252,67 +262,67 @@ struct SettingsView: View {
                         }
                     }
                     #endif
-                    XboxChoiceRow(id: "set-framegen", title: "Performance profile",
-                                  detail: "Turbo adjusts interpolation to frame timing, workload, and heat. Latency leaves interpolation off; Balanced and Quality use the original fixed profiles. Requires an 8-bit stream and supported VideoToolbox hardware on iOS or macOS 26+. Generated pictures smooth motion but do not increase the game's own frame rate.",
-                                  options: FrameGeneration.allCases, label: \.label, selection: $settings.frameGeneration)
+                    XboxChoiceRow(id: "set-framegen", title: "Leistungsprofil",
+                                  detail: "Turbo passt Zwischenbilder an Last und Wärme an. Die Bildrate des Spiels selbst steigt dadurch nicht.",
+                                  options: FrameGeneration.allCases, label: { germanOption($0.label) }, selection: $settings.frameGeneration)
                     let profile = TurboGameProfile.gtaVISeriesS
-                    XboxRow(id: "set-gta-series-s", title: "Apply \(profile.title)", action: {
+                    XboxRow(id: "set-gta-series-s", title: "\(profile.title) aktivieren", action: {
                         settings.gtaTVMode = true
                         showExpert = false
                     }) { Image(systemName: "gamecontroller").foregroundStyle(Xbox.secondaryText) }
                     if settings.frameGeneration != .off {
-                        XboxToggleRow(id: "set-framegen-awake", title: "Keep GPU responsive",
-                                      detail: "Turbo uses short bursts only when measured work is getting slower. Fixed profiles retain the original behavior.",
+                        XboxToggleRow(id: "set-framegen-awake", title: "Grafikchip reaktionsbereit halten",
+                                      detail: "Turbo hält den Grafikchip nur kurz aktiv, wenn die Verarbeitung messbar langsamer wird.",
                                       isOn: $settings.frameGenerationKeepAwake)
                     }
                 }
 
-                XboxSection(title: "Experimental: Spatial Fill") {
-                    XboxChoiceRow(id: "set-spatialfill", title: "Spatial Fill",
-                                  detail: "On a screen wider than the picture (21:9, 32:9, a wide window), fills the whole width instead of showing bars: the middle keeps its true shape and the sides are stretched more. On one a little taller (a 16:10 laptop, a 4:3 iPad) it fills the height the same way. Smart follows the picture: it puts the stretch where there's little detail, keeps it still while the camera moves, cross-fades at scene cuts, and finds the HUD and keeps it at its true shape at the screen edges. Panoramic is a fixed curve that doesn't follow the picture; it too can keep the HUD's shape. \"Smart, alternative analysis\" is the same with a different analysis of the picture (a lighter downscale read from the video's luma plane, and HUD statistics per cell computed on the GPU), for comparing the two. Takes the place of the Scaling setting while it applies.",
-                                  options: SpatialFillMode.allCases, label: \.label, selection: $settings.spatialFill)
+                XboxSection(title: "Experimentell: Bildfüllung") {
+                    XboxChoiceRow(id: "set-spatialfill", title: "Bildfüllung",
+                                  detail: "Füllt breite oder hohe Bildschirme, statt Balken zu zeigen. Experimentell; ersetzt dann das normale Bildformat.",
+                                  options: SpatialFillMode.allCases, label: { germanOption($0.label) }, selection: $settings.spatialFill)
                     if settings.spatialFill.isSmart {
-                    XboxChoiceRow(id: "set-spatialfill-style", title: "Smart style",
-                                  detail: "Strong keeps more of the middle at its true shape and stretches the sides harder; Gentle spreads the stretch more evenly. At 32:9 the middle can only keep its shape in a narrower band.",
-                                  options: SpatialFillStyle.allCases, label: \.label, selection: $settings.spatialFillStyle)
+                    XboxChoiceRow(id: "set-spatialfill-style", title: "Art der dynamischen Bildfüllung",
+                                  detail: "Regelt, wie stark sich das Bild zur Bildschirmkante dehnt.",
+                                  options: SpatialFillStyle.allCases, label: { germanOption($0.label) }, selection: $settings.spatialFillStyle)
                     }
                     if settings.spatialFill.isSmart || settings.spatialFill == .panoramic {
-                    XboxToggleRow(id: "set-spatialfill-hud", title: "Keep the HUD's shape",
-                                  detail: "Finds the HUD (what stays put with sharp edges while the game world moves) and keeps it at its true shape at the screen edges; the stretch moves inwards while it's on screen. It needs the picture to move to tell a HUD from scenery. Panoramic then analyses the picture too, only for this.",
+                    XboxToggleRow(id: "set-spatialfill-hud", title: "Spielanzeigen unverzerrt lassen",
+                                  detail: "Versucht Anzeigen wie Minikarte und HUD an den Rändern unverzerrt zu halten.",
                                   isOn: $settings.spatialFillHUD)
                     }
                     if settings.spatialFill.isGenerated {
-                    XboxToggleRow(id: "set-spatialfill-genhud", title: "Keep the HUD out of the generated bars",
-                                  detail: "Leaves the HUD out of what the bars are generated from. Off, a HUD at the picture's edge is continued into the bars.",
+                    XboxToggleRow(id: "set-spatialfill-genhud", title: "Spielanzeigen nicht in Bildränder übernehmen",
+                                  detail: "Erkennt Spielanzeigen und lässt sie bei der Erzeugung der Bildränder aus.",
                                   isOn: $settings.spatialFillGeneratedHUD)
                     }
-                    XboxToggleRow(id: "set-spatialfillcapture", title: "Test-frame capture in the stream menu",
-                                  detail: "Adds \"Capture test frame\" to the stream menu. It saves the next decoded frame as a PNG, the material the Spatial Fill comparison harness (scripts/spatial-fill) renders at 21:9 and 32:9.",
+                    XboxToggleRow(id: "set-spatialfillcapture", title: "Testbild im Stream-Menü speichern",
+                                  detail: "Speichert auf Wunsch das nächste decodierte Bild als PNG.",
                                   isOn: $settings.spatialFillCapture)
-                    XboxRow(id: "set-spatialfillfolder", title: "Show test frames folder", action: {
+                    XboxRow(id: "set-spatialfillfolder", title: "Ordner für Testbilder öffnen", action: {
                         let url = AppSettings.spatialFillFramesURL
                         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
                         Platform.reveal(url)
                     }) { Image(systemName: "folder").foregroundStyle(Xbox.secondaryText) }
                 }
 
-                XboxSection(title: "Log") {
-                    XboxRow(id: "set-log", title: "Show log", action: { showLog = true }) {
+                XboxSection(title: "Protokoll") {
+                    XboxRow(id: "set-log", title: "Protokoll anzeigen", action: { showLog = true }) {
                         Image(systemName: "chevron.right").foregroundStyle(Xbox.secondaryText)
                     }
                     #if os(iOS)
-                    XboxRow(id: "set-files", title: "Open app folder in Files", action: { Platform.reveal(Platform.dataDirectory) }) {
+                    XboxRow(id: "set-files", title: "App-Ordner in „Dateien“ öffnen", action: { Platform.reveal(Platform.dataDirectory) }) {
                         Image(systemName: "folder").foregroundStyle(Xbox.secondaryText)
                     }
                     #else
-                    XboxRow(id: "set-reveallog", title: "Reveal log file in Finder", action: { Platform.reveal(Log.shared.logFileURL) }) {
+                    XboxRow(id: "set-reveallog", title: "Protokolldatei im Finder anzeigen", action: { Platform.reveal(Log.shared.logFileURL) }) {
                         Image(systemName: "folder").foregroundStyle(Xbox.secondaryText)
                     }
                     #endif
                 }
 
-                XboxSection(title: "About") {
-                    XboxRow(id: "set-licenses", title: "Open-source licences", detail: "Greenlight, WebRTC and the libraries inside it", action: { showLicenses = true }) {
+                XboxSection(title: "Über die App") {
+                    XboxRow(id: "set-licenses", title: "Open-Source-Lizenzen", detail: "Greenlight, WebRTC und weitere Bibliotheken", action: { showLicenses = true }) {
                         Image(systemName: "chevron.right").foregroundStyle(Xbox.secondaryText)
                     }
                 }
@@ -399,9 +409,9 @@ struct SettingsView: View {
     private var keyboardMouseDetail: String {
         switch settings.keyboardMouse {
         case .off:
-            return "A keyboard and mouse do nothing in the game."
+            return "Tastatur und Maus steuern das Spiel nicht."
         case .gamepad:
-            return "The keyboard is a controller: Enter/Space = A, Esc/Delete = B, X, Y, arrows = D-pad, WASD = left stick, HUJK = right stick, Q/E = bumpers, Z/C = triggers, M = Menu, V = View, N = Xbox button. The mouse is not used."
+            return "Tastatur als Controller: Eingabe/Leertaste = A, Escape/Entf = B, Pfeile = Steuerkreuz, WASD = linker Stick, HUJK = rechter Stick, Q/E = Schultertasten, Z/C = Trigger, M = Menü, V = Ansicht, N = Xbox-Taste. Die Maus bleibt aus."
         case .mouseAim:
             let layout = "Experimental. For games that only take a controller, laid out like a PC shooter. Mouse = right stick, left button = RT, right button = LT, middle button or V = right stick click. WASD = left stick, Shift = left stick click, Space/Enter = A, Ctrl or C = B, R = X, F = Y, Q = LB, E = RB, arrows or 1–4 = D-pad (up, right, down, left), Tab = View, Esc = Menu, N = Xbox button."
             #if os(macOS)
@@ -411,9 +421,9 @@ struct SettingsView: View {
             #endif
         case .native:
             #if os(macOS)
-            return "Experimental. For games that support a keyboard and mouse: they reach the game as themselves, not as a controller. Click the picture to capture the pointer; press ⌘ to get it back."
+            return "Experimentell. In kompatiblen Spielen werden Maus und Tastatur direkt weitergegeben. Klick ins Bild fängt den Mauszeiger ein; ⌘ gibt ihn frei."
             #else
-            return "Experimental. For games that support a keyboard and mouse: a connected keyboard and mouse reach the game as themselves, not as a controller."
+            return "Experimentell. Kompatible Spiele erhalten die Eingaben direkt als Maus und Tastatur."
             #endif
         }
     }
@@ -446,7 +456,7 @@ struct LicensesView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            XboxButton(id: "licenses-back", title: "Back", systemImage: "chevron.left", prominent: false, action: onClose)
+            XboxButton(id: "licenses-back", title: "Zurück", systemImage: "chevron.left", prominent: false, action: onClose)
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     ForEach(Self.texts, id: \.name) { item in
@@ -463,5 +473,46 @@ struct LicensesView: View {
         }
         .padding(20)
         .padScope("licenses", onBack: onClose)
+    }
+}
+
+// The values behind these display labels are left untouched to preserve saved settings.
+func germanOption(_ english: String) -> String {
+    switch english {
+    case "On": "An"
+    case "Off": "Aus"
+    case "Unknown": "Status unbekannt"
+    case "1440p (best)": "1440p (höchste Auflösung)"
+    case "Fit (letterbox)": "Einpassen (schwarze Ränder)"
+    case "Zoom (fill, crop)": "Füllen (Bild wird beschnitten)"
+    case "Stretch": "Strecken"
+    case "Off (bilinear)": "Aus (bilinear)"
+    case "Off (SDR)": "Aus (SDR)"
+    case "Subtle (up to 1.5×)": "Leicht (bis 1,5×)"
+    case "Medium (up to 2.5×)": "Mittel (bis 2,5×)"
+    case "Strong (up to 4×)": "Stark (bis 4×)"
+    case "Not used": "Aus"
+    case "Keyboard plays as a controller": "Tastatur als Controller"
+    case "Keyboard and mouse play as a controller": "Tastatur und Maus als Controller"
+    case "Sent to the game as keyboard and mouse": "Tastatur und Maus an das Spiel senden"
+    case "From Quality setting": "Nach Videoqualität"
+    case "From Quality / 16:10 setting": "Nach Videoqualität / 16:10"
+    case "Off (use the Scaling setting)": "Aus (normales Bildformat)"
+    case "Panoramic (fixed warp)": "Panorama (feste Verzerrung)"
+    case "Smart (follows the picture)": "Dynamisch (folgt der Szene)"
+    case "Smart, alternative analysis": "Dynamisch (alternative Analyse)"
+    case "Generated bars (MI-GAN)": "Generierte Bildränder (MI-GAN)"
+    case "Generated bars, finer (MI-GAN 512, 2× cost)": "Feinere Bildränder (doppelte Last)"
+    case "Generated bars, a tile per bar (2× cost)": "Generiert je Bildrand (doppelte Last)"
+    case "Gentle (spread the stretch)": "Sanft (gleichmäßig verteilt)"
+    case "Balanced": "Ausgewogen"
+    case "Strong (keep the middle true)": "Stark (Bildmitte unverzerrt)"
+    case "Latency · No generated frames": "Niedrige Latenz · Ohne Zwischenbilder"
+    case "Up to 60 fps, fastest (generated at 576p)": "Bis zu 60 Bilder/s · Sehr schnell (576p)"
+    case "Up to 60 fps, fast (generated at 720p)": "Bis zu 60 Bilder/s · Schnell (720p)"
+    case "Balanced · 75% size, tiled": "Ausgewogen · 75 % Auflösung, gekachelt"
+    case "Quality · Full size, tiled": "Qualität · Volle Auflösung, gekachelt"
+    case "Turbo · Adaptive": "Turbo · Automatisch angepasst"
+    default: english
     }
 }
