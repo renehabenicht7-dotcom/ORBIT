@@ -14,6 +14,7 @@ permissions:
 
 jobs:
   build-and-test:
+    if: github.ref != 'refs/heads/dev/r02-stability'
     name: Build and test
     runs-on: macos-26
     timeout-minutes: 30
@@ -73,9 +74,9 @@ jobs:
 
   stability-ios:
     if: github.event_name == 'push' && github.ref == 'refs/heads/dev/r02-stability'
-    name: iOS device compile only (no IPA)
+    name: Xcode 27 iOS device compile and Mac tests
     runs-on: xcode-27
-    timeout-minutes: 18
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
@@ -104,3 +105,9 @@ jobs:
             -configuration Release -destination 'generic/platform=iOS' \
             -derivedDataPath "$RUNNER_TEMP/r02-compile-only" \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM=""
+
+      - name: Test (Mac on the same Apple Silicon runner)
+        if: ${{ !cancelled() }}
+        run: |
+          xcodebuild test -project iGreenLight.xcodeproj -scheme iGreenLight \
+            -derivedDataPath "$RUNNER_TEMP/r02-mac-tests" -destination 'platform=macOS,arch=arm64'
