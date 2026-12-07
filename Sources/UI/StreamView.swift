@@ -9,6 +9,28 @@ enum StreamWindow {
 #else
 import GameController
 import UIKit
+
+/// An output preference, not the system's current AirPlay or HDMI connection state.
+private enum StreamVideoOutput: String, CaseIterable {
+    case automatic, hdmi, airPlay
+
+    var label: String {
+        switch self {
+        case .automatic: "Standard"
+        case .hdmi: "USB-C / HDMI"
+        case .airPlay: "AirPlay-Spiegelung"
+        }
+    }
+
+    func usesExternalScene(usesGTAAuto: Bool, legacyHDMI: Bool, isTerminal: Bool) -> Bool {
+        guard !isTerminal else { return false }
+        switch self {
+        case .automatic: return usesGTAAuto || legacyHDMI
+        case .hdmi: return true
+        case .airPlay: return false
+        }
+    }
+}
 #endif
 
 /// Owns a StreamSession for the lifetime of the stream window.
@@ -59,6 +81,7 @@ struct StreamView: View {
     #endif
     #if os(iOS)
     @AppStorage(TurboExternalVideo.settingKey) private var externalVideo = false
+    @AppStorage("turbo.videoOutput") private var videoOutput: StreamVideoOutput = .automatic
     /// On-screen gamepad: on while no controller is connected (if the setting allows), or toggled from the controls.
     @State private var touchControls = AppSettings.shared.touchControls && !GamepadInput.anyConnected
     @State private var controllerConnected = GamepadInput.anyConnected
@@ -86,7 +109,9 @@ struct StreamView: View {
                     MetalVideoView(renderer: renderer, onClick: { session.mouse.capture() })
                     #else
                     MetalVideoView(renderer: renderer,
-                                   externalVideo: (session.usesGTAAuto || externalVideo) && !session.phase.isTerminal,
+                                   externalVideo: videoOutput.usesExternalScene(usesGTAAuto: session.usesGTAAuto,
+                                                                               legacyHDMI: externalVideo,
+                                                                               isTerminal: session.phase.isTerminal),
                                    pinToTop: !wide && touchControls && !passive)
                     #endif
                 }
@@ -301,6 +326,7 @@ struct StreamView: View {
 
     private var gtaDisplayLabel: String {
         #if os(iOS)
+        if videoOutput == .airPlay { return "iPhone · AirPlay über Kontrollzentrum" }
         switch externalOutput.status {
         case .active(let display):
             let resolution = display.width.flatMap { w in display.height.map { h in "\(w)×\(h)" } } ?? "Auflösung unbekannt"
@@ -319,7 +345,9 @@ struct StreamView: View {
         let render = session.renderer?.turboDiagnosticsSummary ?? "Noch keine Messdaten"
         let output: String
         #if os(iOS)
-        if case .active(let display) = externalOutput.status {
+        if videoOutput == .airPlay {
+            output = "AirPlay-Spiegelung gewählt; Verbindung über iOS nicht geprüft"
+        } else if case .active(let display) = externalOutput.status {
             let buffer = display.renderWidth.flatMap { w in display.renderHeight.map { h in "\(w)×\(h)" } } ?? "unbekannt"
             output = "Renderpuffer: \(buffer); App-Taktziel: \(display.requestedFPS) Hz"
         } else {
@@ -560,7 +588,7 @@ struct StreamMenu: View {
     @State private var gtaDiagnosticsOpen = false
     #if os(iOS)
     @Binding var touchControls: Bool
-    @AppStorage(TurboExternalVideo.settingKey) private var externalVideo = false
+    @AppStorage("turbo.videoOutput") private var videoOutput: StreamVideoOutput = .automatic
     #endif
     @EnvironmentObject var settings: AppSettings
     @Environment(\.dismiss) private var dismiss
@@ -658,7 +686,14 @@ struct StreamMenu: View {
                         XboxChoiceRow(id: "menu-mouseaim-aiming", title: "Mouse aim speed while aiming", options: [50, 60, 70, 80, 90, 100, 125, 150], label: { "\($0)%" }, selection: $settings.mouseAimAiming)
                         }
                         #if os(iOS)
-                        XboxToggleRow(id: "menu-external-video", title: "Game picture on external display", isOn: $externalVideo)
+                        XboxChoiceRow(id: "menu-external-video", title: "TV-Ausgabe",
+                                      options: StreamVideoOutput.allCases, label: \.label, selection: $videoOutput)
+                        if videoOutput == .airPlay {
+                            Text("Am Fire TV zuerst den AirPlay-Empfänger öffnen. Dann am iPhone im Kontrollzentrum „Bildschirmsynchronisierung“ wählen. Für kabellos das HDMI-Kabel trennen.")
+                                .font(.caption)
+                                .foregroundStyle(Xbox.secondaryText)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
                         XboxToggleRow(id: "menu-touch", title: "On-screen controls", disabled: passive, isOn: $touchControls)
                         #endif
                         XboxRow(id: "menu-keyframe", title: "Request keyframe", action: { session.requestKeyframe() }) { Image(systemName: "arrow.clockwise").foregroundStyle(Xbox.secondaryText) }
