@@ -554,6 +554,16 @@ final class FrameInterpolationEngine: @unchecked Sendable {
         var processors: [VTFrameProcessor] = []
         var sourcePool: CVPixelBufferPool?, destinationPool: CVPixelBufferPool?, outputPool: CVPixelBufferPool?
         init(key: Key) { self.key = key }
+
+        deinit {
+            // The generating call retains the Session until its outstanding VideoToolbox callbacks
+            // have finished. The thread that swaps a new model in must not end these processors first.
+            let retired = processors
+            guard !retired.isEmpty else { return }
+            DispatchQueue.global(qos: .utility).async {
+                for processor in retired { _ = IGLCatchingException({ processor.endSession() }) }
+            }
+        }
     }
 
     private let device: MTLDevice
@@ -566,6 +576,7 @@ final class FrameInterpolationEngine: @unchecked Sendable {
     private let lock = NSLock()
     private var session: Session?
     private var pendingKey: Key?
+    private var setupEpoch = FrameDeliveryEpoch()
     private var failedKeys = Set<Key>()
     private let setupQueue = DispatchQueue(label: "app.igreenlight.framegen.setup", qos: .userInitiated)
     /// The tiles of the frame that was `current` last time, which is `previous` this time.
@@ -615,9 +626,18 @@ final class FrameInterpolationEngine: @unchecked Sendable {
         let s = session
         let ready = s?.key == key
         let failed = failedKeys.contains(key)
-        if !ready && pendingKey != key && !failed {
+        if ready || failed {
+            // We went back to the resident format, or to one already rejected.
+            // A different pending model must not bump the usable model as it finishes.
+            if pendingKey != nil {
+                pendingKey = nil
+                setupEpoch.invalidate()
+            }
+        } else if pendingKey != key {
             pendingKey = key
-            setupQueue.async { [weak self] in self?.startSession(key) }
+            setupEpoch.invalidate()
+            let ticket = setupEpoch.current
+            setupQueue.async { [weak self] in self?.startSession(key, ticket: ticket) }
         }
         lock.unlock()
         guard ready, let s else { return .unavailable(failed ? "the interpolator refused \(plan.summary)" : "loading the model for \(plan.summary)…") }
@@ -707,32 +727,28 @@ final class FrameInterpolationEngine: @unchecked Sendable {
     }
 
     /// A new session for the same picture, after the old one failed: the next `generate` starts it.
-    private func restart() {
-        lock.lock()
-        let old = session
-        session = nil
-        pendingKey = nil
-        lock.unlock()
-        cached = []
-        // Not ended on this thread: a session in a state to raise exceptions may do it again there.
-        // Nor on the queue that starts sessions: if ending one never returns, the next must still start.
-        DispatchQueue.global(qos: .utility).async { old?.processors.forEach { p in _ = IGLCatchingException({ p.endSession() }) } }
-    }
+    private func restart() { clearSession(clearFailures: false) }
 
     /// Lets go of the sessions (each holds a model) and the cached tiles.
-    func reset() {
+    func reset() { clearSession(clearFailures: true) }
+
+    private func clearSession(clearFailures: Bool) {
         lock.lock()
-        let s = session
         session = nil
-        failedKeys.removeAll()
+        pendingKey = nil
+        setupEpoch.invalidate()
+        if clearFailures { failedKeys.removeAll() }
         lock.unlock()
         cached = []
-        s?.processors.forEach { $0.endSession() }
     }
 
     // MARK: Sessions
 
-    private func startSession(_ key: Key) {
+    private func startSession(_ key: Key, ticket: UInt64) {
+        lock.lock()
+        let stillRequested = setupEpoch.accepts(ticket) && pendingKey == key
+        lock.unlock()
+        guard stillRequested else { return }
         let t0 = Date()
         let s = Session(key: key)
         var ok = false
@@ -755,32 +771,37 @@ final class FrameInterpolationEngine: @unchecked Sendable {
                    let fb = VTFrameProcessorFrame(buffer: b, presentationTimeStamp: CMTime(value: 3000, timescale: 90_000)),
                    let fd = VTFrameProcessorFrame(buffer: d, presentationTimeStamp: CMTime(value: 1500, timescale: 90_000)),
                    let params = VTLowLatencyFrameInterpolationParameters(sourceFrame: fb, previousFrame: fa, interpolationPhase: [0.5], destinationFrames: [fd]) {
-                    var refused: Error?
+                    let refused = Failure()
                     for p in s.processors {
                         let done = DispatchSemaphore(value: 0)
-                        p.process(parameters: params) { _, error in refused = refused ?? error; done.signal() }
+                        if let reason = IGLCatchingException({
+                            p.process(parameters: params) { _, error in
+                                if let error { refused.set(error.localizedDescription) }
+                                done.signal()
+                            }
+                        }) {
+                            refused.set(reason)
+                            break
+                        }
                         done.wait()
+                        if refused.reason != nil { break }
                     }
-                    if let refused { throw refused }
+                    if let reason = refused.reason {
+                        throw NSError(domain: "iGreenLight.FrameGeneration", code: 1,
+                                      userInfo: [NSLocalizedDescriptionKey: reason])
+                    }
                     ok = s.outputPool != nil
                 }
             } catch {
                 log("FrameGen", "session failed for \(key.plan.summary): \(error.localizedDescription)")
             }
         }
-        if ok { log("FrameGen", "ready for \(key.plan.sourceWidth)x\(key.plan.sourceHeight), \(key.plan.summary), in \(String(format: "%.0f", Date().timeIntervalSince(t0) * 1000)) ms") }
         lock.lock()
-        if pendingKey == key { pendingKey = nil }
-        if ok {
-            let old = session
-            session = s
-            lock.unlock()
-            old?.processors.forEach { $0.endSession() }
-        } else {
-            failedKeys.insert(key)
-            lock.unlock()
-            s.processors.forEach { $0.endSession() }
-        }
+        guard setupEpoch.accepts(ticket), pendingKey == key else { lock.unlock(); return }
+        pendingKey = nil
+        if ok { session = s } else { failedKeys.insert(key) }
+        lock.unlock()
+        if ok { log("FrameGen", "ready for \(key.plan.sourceWidth)x\(key.plan.sourceHeight), \(key.plan.summary), in \(String(format: "%.0f", Date().timeIntervalSince(t0) * 1000)) ms") }
     }
 
     private static func pool(_ attributes: [String: Any]) -> CVPixelBufferPool? {
