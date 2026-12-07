@@ -19,6 +19,43 @@ enum FrameGeneration: String, CaseIterable, Identifiable, Codable {
     }
 }
 
+// BEGIN FRAME CALLBACK WAIT
+/// Each submitted operation owns one ticket. A late or duplicate callback cannot unblock
+/// another batch or turn a timed-out frame into a deliverable frame.
+final class FrameCallbackWait: @unchecked Sendable {
+    enum Result: Equatable { case complete, failed(String), timedOut }
+
+    private let group = DispatchGroup()
+    private let lock = NSLock()
+    private var next = 0
+    private var pending = Set<Int>()
+    private var failure: String?
+
+    func submit() -> @Sendable (String?) -> Void {
+        lock.lock()
+        next += 1
+        let ticket = next
+        pending.insert(ticket)
+        group.enter()
+        lock.unlock()
+        return { [self] reason in
+            lock.lock()
+            guard pending.remove(ticket) != nil else { lock.unlock(); return }
+            if failure == nil { failure = reason }
+            lock.unlock()
+            group.leave()
+        }
+    }
+
+    /// The caller submits all work before waiting. A timed-out batch is never reused.
+    func wait(until deadline: DispatchTime) -> Result {
+        guard group.wait(timeout: deadline) == .success else { return .timedOut }
+        lock.lock(); defer { lock.unlock() }
+        return failure.map(Result.failed) ?? .complete
+    }
+}
+// END FRAME CALLBACK WAIT
+
 // BEGIN FRAME DELIVERY EPOCH
 /// A frame admitted before a mode or lifecycle change must not reach the new path.
 /// Access is serialized by the owning generator's existing lock.

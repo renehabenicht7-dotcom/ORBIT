@@ -556,8 +556,8 @@ final class FrameInterpolationEngine: @unchecked Sendable {
         init(key: Key) { self.key = key }
 
         deinit {
-            // The generating call retains the Session until its outstanding VideoToolbox callbacks
-            // have finished. The thread that swaps a new model in must not end these processors first.
+            // A generating call retains its session through the bounded callback wait. After a
+            // timeout, only this cleanup path can touch the retired processors, off the video queues.
             let retired = processors
             guard !retired.isEmpty else { return }
             DispatchQueue.global(qos: .utility).async {
@@ -578,6 +578,8 @@ final class FrameInterpolationEngine: @unchecked Sendable {
     private var pendingKey: Key?
     private var setupEpoch = FrameDeliveryEpoch()
     private var failedKeys = Set<Key>()
+    private var callbackTimedOut = false
+    private static let callbackTimeout = "VideoToolbox callback timed out; passing through real frames"
     private let setupQueue = DispatchQueue(label: "app.igreenlight.framegen.setup", qos: .userInitiated)
     /// The tiles of the frame that was `current` last time, which is `previous` this time.
     /// The tiles of the two pictures last worked on: the next call is for the same two, or for the later one and a new one.
@@ -623,6 +625,7 @@ final class FrameInterpolationEngine: @unchecked Sendable {
         let key = Key(plan: plan, format: CVPixelBufferGetPixelFormatType(current))
 
         lock.lock()
+        guard !callbackTimedOut else { lock.unlock(); return .unavailable(Self.callbackTimeout) }
         let s = session
         let ready = s?.key == key
         let failed = failedKeys.contains(key)
@@ -663,8 +666,9 @@ final class FrameInterpolationEngine: @unchecked Sendable {
         let t1 = Int64(currentRTP) + (1 << 33), t0 = t1 - step
         // By phase, then by tile.
         var made = [[CVPixelBuffer]](repeating: [], count: phases.count)
-        let done = DispatchGroup()
-        let failure = Failure()
+        let done = FrameCallbackWait()
+        // A recovery deadline, not the normal per-frame performance budget.
+        let deadline = DispatchTime.now() + .milliseconds(120)
         // All the tiles are asked for at once, each of its own session.
         for i in plan.tiles.indices {
             let outs = phases.compactMap { _ in Self.buffer(from: s.destinationPool) }
@@ -675,19 +679,28 @@ final class FrameInterpolationEngine: @unchecked Sendable {
                   let a = VTFrameProcessorFrame(buffer: before[i], presentationTimeStamp: CMTime(value: t0, timescale: 90_000)),
                   let b = VTFrameProcessorFrame(buffer: after[i], presentationTimeStamp: CMTime(value: t1, timescale: 90_000)),
                   let params = VTLowLatencyFrameInterpolationParameters(sourceFrame: b, previousFrame: a, interpolationPhase: phases, destinationFrames: ds)
-            else { done.wait(); return .unavailable("no buffers for the tiles") }
-            done.enter()
+            else {
+                if done.wait(until: deadline) == .timedOut {
+                    disableAfterCallbackTimeout()
+                    return .unavailable(Self.callbackTimeout)
+                }
+                return .unavailable("no buffers for the tiles")
+            }
+            let finish = done.submit()
             if let reason = IGLCatchingException({ s.processors[i].process(parameters: params) { _, error in
-                if let error { failure.set(error.localizedDescription) }
-                done.leave()
+                // Keep the frame parameters alive for a late callback, without retaining its session.
+                withExtendedLifetime(params) { finish(error?.localizedDescription) }
             } }) {
-                failure.set(reason)
-                done.leave()
+                finish(reason)
             }
             for (k, out) in outs.enumerated() { made[k].append(out) }
         }
-        done.wait()
-        if let reason = failure.reason {
+        switch done.wait(until: deadline) {
+        case .complete: break
+        case .timedOut:
+            disableAfterCallbackTimeout()
+            return .unavailable(Self.callbackTimeout)
+        case .failed(let reason):
             // It costs this frame; a new session is tried, but not over and over: each holds a model.
             let now = CFAbsoluteTimeGetCurrent()
             if now - lastRestart > 5 {
@@ -718,12 +731,16 @@ final class FrameInterpolationEngine: @unchecked Sendable {
         return .frames(outputs, plan)
     }
 
-    /// What went wrong in any of the tiles, from whichever thread says so.
-    private final class Failure: @unchecked Sendable {
-        private let lock = NSLock()
-        private var value: String?
-        func set(_ reason: String) { lock.lock(); value = value ?? reason; lock.unlock() }
-        var reason: String? { lock.lock(); defer { lock.unlock() }; return value }
+    /// Called only on the generation queue, after the last bounded wait.
+    private func disableAfterCallbackTimeout() {
+        lock.lock()
+        callbackTimedOut = true
+        session = nil
+        pendingKey = nil
+        setupEpoch.invalidate()
+        lock.unlock()
+        cached = []
+        log("FrameGen", Self.callbackTimeout)
     }
 
     /// A new session for the same picture, after the old one failed: the next `generate` starts it.
@@ -737,7 +754,10 @@ final class FrameInterpolationEngine: @unchecked Sendable {
         session = nil
         pendingKey = nil
         setupEpoch.invalidate()
-        if clearFailures { failedKeys.removeAll() }
+        if clearFailures {
+            failedKeys.removeAll()
+            callbackTimedOut = false
+        }
         lock.unlock()
         cached = []
     }
@@ -752,6 +772,7 @@ final class FrameInterpolationEngine: @unchecked Sendable {
         let t0 = Date()
         let s = Session(key: key)
         var ok = false
+        var probeTimedOut = false
         if let cfg = VTLowLatencyFrameInterpolationConfiguration(frameWidth: key.plan.tileWidth, frameHeight: key.plan.tileHeight, numberOfInterpolatedFrames: Self.maxPhases) {
             s.sourcePool = Self.pool(cfg.sourcePixelBufferAttributes)
             s.destinationPool = Self.pool(cfg.destinationPixelBufferAttributes)
@@ -771,22 +792,25 @@ final class FrameInterpolationEngine: @unchecked Sendable {
                    let fb = VTFrameProcessorFrame(buffer: b, presentationTimeStamp: CMTime(value: 3000, timescale: 90_000)),
                    let fd = VTFrameProcessorFrame(buffer: d, presentationTimeStamp: CMTime(value: 1500, timescale: 90_000)),
                    let params = VTLowLatencyFrameInterpolationParameters(sourceFrame: fb, previousFrame: fa, interpolationPhase: [0.5], destinationFrames: [fd]) {
-                    let refused = Failure()
+                    let deadline = DispatchTime.now() + .seconds(2)
                     for p in s.processors {
-                        let done = DispatchSemaphore(value: 0)
+                        let probe = FrameCallbackWait()
+                        let finish = probe.submit()
                         if let reason = IGLCatchingException({
                             p.process(parameters: params) { _, error in
-                                if let error { refused.set(error.localizedDescription) }
-                                done.signal()
+                                withExtendedLifetime(params) { finish(error?.localizedDescription) }
                             }
                         }) {
-                            refused.set(reason)
-                            break
+                            finish(reason)
                         }
-                        done.wait()
-                        if refused.reason != nil { break }
-                    }
-                    if let reason = refused.reason {
+                        let reason: String
+                        switch probe.wait(until: deadline) {
+                        case .complete: continue
+                        case .failed(let failure): reason = failure
+                        case .timedOut:
+                            probeTimedOut = true
+                            reason = Self.callbackTimeout
+                        }
                         throw NSError(domain: "iGreenLight.FrameGeneration", code: 1,
                                       userInfo: [NSLocalizedDescriptionKey: reason])
                     }
@@ -799,7 +823,15 @@ final class FrameInterpolationEngine: @unchecked Sendable {
         lock.lock()
         guard setupEpoch.accepts(ticket), pendingKey == key else { lock.unlock(); return }
         pendingKey = nil
-        if ok { session = s } else { failedKeys.insert(key) }
+        if probeTimedOut {
+            callbackTimedOut = true
+            session = nil
+            setupEpoch.invalidate()
+        } else if ok {
+            session = s
+        } else {
+            failedKeys.insert(key)
+        }
         lock.unlock()
         if ok { log("FrameGen", "ready for \(key.plan.sourceWidth)x\(key.plan.sourceHeight), \(key.plan.summary), in \(String(format: "%.0f", Date().timeIntervalSince(t0) * 1000)) ms") }
     }
