@@ -1,48 +1,32 @@
 name: Turbo iOS (unsigned)
-run-name: R02 iPhone German UI and connection update SDK 26
 
 on:
   workflow_dispatch:
-  push:
-    branches: ["dev/r02-stability"]
-    paths: [".github/workflows/turbo-ios.yml"]
 
 permissions:
   contents: read
 
 concurrency:
   group: turbo-ios-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   unsigned-ipa:
-    runs-on: macos-26-intel
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: xcode-27
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
-          # Build the verified R02 source without including CI-only trigger changes.
-          ref: 4285971c7837d4b0b6e1d4c9a4d525abf1d45ea7
           persist-credentials: false
 
       - name: Record actual compiler and SDK
         run: |
           xcodebuild -version
-          if ! xcrun metal --version; then
-            xcodebuild -downloadComponent MetalToolchain
-          fi
-          xcrun metal --version
           sdk="$(xcrun --sdk iphoneos --show-sdk-version)"
           echo "iOS SDK: $sdk"
-          test "${sdk%%.*}" -eq 26
-          swift --version
-          test "$(git rev-parse HEAD)" = 4285971c7837d4b0b6e1d4c9a4d525abf1d45ea7
-          mkdir -p "$RUNNER_TEMP/turbo-ipa"
-          {
-            git rev-parse HEAD
-            xcodebuild -version
-            echo "iOS SDK: $sdk"
-          } > "$RUNNER_TEMP/turbo-ipa/BuildInfo.txt"
+          test "${sdk%%.*}" -ge 27
+          git rev-parse HEAD
 
       - name: Test adaptive policy
         run: |
@@ -112,10 +96,9 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: iGreenLight-Turbo-SDK26-DE-unsigned
+          name: iGreenLight-Turbo-unsigned
           path: |
             ${{ runner.temp }}/turbo-ipa/*.ipa
             ${{ runner.temp }}/turbo-ipa/SHA256SUMS.txt
-            ${{ runner.temp }}/turbo-ipa/BuildInfo.txt
           if-no-files-found: error
           retention-days: 7
