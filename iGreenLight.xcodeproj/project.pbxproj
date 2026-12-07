@@ -1026,7 +1026,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = app.igreenlight.iGreenLight;
+				PRODUCT_BUNDLE_IDENTIFIER = app.igreenlight.turbo;
 				PRODUCT_NAME = iGreenLight;
 				SDKROOT = iphoneos;
 				SWIFT_OBJC_BRIDGING_HEADER = "Platforms/iOS/Headers/Bridging-Header.h";
@@ -1210,7 +1210,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = app.igreenlight.iGreenLight;
+				PRODUCT_BUNDLE_IDENTIFIER = app.igreenlight.turbo;
 				PRODUCT_NAME = iGreenLight;
 				SDKROOT = iphoneos;
 				SWIFT_OBJC_BRIDGING_HEADER = "Platforms/iOS/Headers/Bridging-Header.h";
