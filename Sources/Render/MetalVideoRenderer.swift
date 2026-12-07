@@ -116,6 +116,7 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
     private var snapOffset = 0.0
     private var pacerDroppedSeen = 0
     private var lastArrival: CFTimeInterval?
+    private var wantsTurboDiagnostics = false
     /// The layer the render queue draws to; refreshed by every display tick.
     private weak var layer: CAMetalLayer?
     /// Headroom the display can show right now, as the main thread last saw it.
@@ -239,6 +240,14 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
     var recentRenderMs: Double? { timing.recentTotal }
     /// Frame pacing of the last few seconds: arrival jitter, intervals on screen, drops and repeats.
     var pacingSummary: String { pacing.current }
+    private let turboDiagnostics = TurboDiagnosticsMeter()
+    /// Opt-in to luma repeat classification when frame generation and the FPS counter are both off.
+    var turboDiagnosticsEnabled: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return wantsTurboDiagnostics }
+        set { lock.lock(); wantsTurboDiagnostics = newValue; lock.unlock() }
+    }
+    /// Aggregate only; safe to include in a user-requested export (no frames, endpoints or identifiers).
+    var turboDiagnosticsSummary: String { turboDiagnostics.summary(at: CACurrentMediaTime()) }
     /// Seconds since the decoder last delivered a frame; nil before the first.
     var secondsSinceLastFrame: Double? {
         lock.lock(); defer { lock.unlock() }
@@ -389,16 +398,18 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
         let now = CACurrentMediaTime(), rtp = UInt32(bitPattern: frame.timeStamp)
         lock.lock()
         lastArrival = now
+        let classifyForTurbo = wantsTurboDiagnostics
         lock.unlock()
         // Every pixel of the frame against the one before, once, for whoever asks whether it is a new picture.
         let generating = frameGenerator.mode != .off
         var change: LumaChange?
-        if generating || frameCounter.enabled {
+        if generating || frameCounter.enabled || classifyForTurbo {
             change = repeatWatch.change(to: (frame.buffer as? RTCCVPixelBuffer)?.pixelBuffer)
             frameCounter.arrived(rtp: rtp, isRepeat: change?.isRepeat ?? false)
         } else {
             repeatWatch = RepeatWatch()
         }
+        turboDiagnostics.decoded(at: now, repeated: change?.isRepeat)
         // With frame generation on, the generator hands the frames to `submit`: the same ones, later some of
         // them, and its own in between.
         if generating { frameGenerator.push(frame, rtp: rtp, at: now, change: change) }
@@ -569,6 +580,8 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
         // The same count in every mode, so they can be compared: display ticks, and those since the last of
         // which no new frame was drawn.
         if let w = pacing.tick(at: tickTime, newFrame: newFrame, dropped: pacerDropped, paced: isPaced) {
+            // Close the telemetry window even when neither overlay nor export is looking at it.
+            _ = turboDiagnostics.summary(at: tickTime)
             log("Pacing", "\(w.summary); stream step \(String(format: "%.2f ±%.2f ms", w.stream.mean, w.stream.sd))"
                 + (w.shownFromDrawTime > 0 ? "; \(w.shownFromDrawTime) intervals from draw times" : "")
                 + (onArrival ? "; drawn on arrival" : ""))
@@ -776,8 +789,9 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
             // (who is told of the console's frames only, not of generated ones).
             let presented = item.generated ? nil : onFramePresented, rtp = item.rtp, arrivedAt = item.at
             let isGenerated = item.generated
-            Self.whenPresented(drawable, cmd) { [pacing, frameCounter, weak self] time in
+            Self.whenPresented(drawable, cmd) { [pacing, frameCounter, turboDiagnostics, weak self] time in
                 pacing.presented(at: time, drawn: tickTime)
+                turboDiagnostics.presented(at: time, arrived: arrivedAt, generated: isGenerated)
                 if time > 0, let self { self.lock.lock(); self.lastShownAt = time; self.lock.unlock() }
                 // Counted only when the display gives the time it showed the frame: none means it never did.
                 #if targetEnvironment(simulator)
@@ -1502,6 +1516,84 @@ final class PacingMeter: @unchecked Sendable {
             if !now.presented { window.shownFromDrawTime += 1 }
         }
         lastShown = now
+    }
+}
+
+/// Distinct decoder and physical-display observations, without draw-time or Simulator stand-ins.
+final class TurboDiagnosticsMeter: @unchecked Sendable {
+    private struct Window {
+        var decoded = 0, repeated = 0, unique = 0
+        var shownReal = 0, shownGenerated = 0
+        var presentationTimes: [Double] = [], realDelays: [Double] = []
+    }
+
+    private static let seconds = 5.0
+    // More than five seconds at 120 Hz, even if the overlay stalls before closing the window.
+    private static let sampleLimit = 1024
+    private let lock = NSLock()
+    private var start: Double?
+    private var window = Window()
+    private var previousSummary: String?
+
+    func decoded(at now: Double, repeated: Bool?) {
+        guard now.isFinite else { return }
+        lock.lock(); defer { lock.unlock() }
+        if start == nil { start = now }
+        window.decoded += 1
+        if repeated == true { window.repeated += 1 }
+        else if repeated == false { window.unique += 1 }
+    }
+
+    func presented(at time: Double, arrived: Double, generated: Bool) {
+        // Simulator and an unconfirmed drawable report zero. They are never presented samples.
+        guard time.isFinite, time > 0 else { return }
+        lock.lock(); defer { lock.unlock() }
+        guard let start, time >= start else { return } // late callback for a window already reported
+        if window.presentationTimes.count < Self.sampleLimit { window.presentationTimes.append(time) }
+        if generated {
+            window.shownGenerated += 1
+        } else {
+            window.shownReal += 1
+            let delay = (time - arrived) * 1000
+            if arrived.isFinite, delay.isFinite, delay >= 0, window.realDelays.count < Self.sampleLimit {
+                window.realDelays.append(delay)
+            }
+        }
+    }
+
+    func summary(at now: Double) -> String {
+        lock.lock(); defer { lock.unlock() }
+        guard let start else { return "Turbo: waiting for decoded frames" }
+        let seconds = now - start
+        guard seconds.isFinite, seconds >= Self.seconds else {
+            return previousSummary ?? "Turbo: sampling first 5 s"
+        }
+        let w = window
+        self.start = now
+        window = Window()
+
+        // Presentation callbacks may arrive out of order. Use the actual timestamps, not callback order.
+        let ordered = w.presentationTimes.sorted()
+        let intervals = zip(ordered, ordered.dropFirst()).compactMap { pair in
+            pair.1 > pair.0 ? (pair.1 - pair.0) * 1000 : nil
+        }
+        let unknown = w.decoded - w.repeated - w.unique
+        let visible = w.shownReal + w.shownGenerated
+        let uniqueRate = w.decoded == unknown ? "n/a" : Self.rate(w.unique, seconds)
+        let visibleRate = visible == 0 ? "n/a" : Self.rate(visible, seconds)
+        let summary = "Decoded \(Self.rate(w.decoded, seconds)) fps | Unique est. \(uniqueRate) fps (\(w.repeated) repeats, \(unknown) unclassified) | Presented \(visibleRate) fps (\(w.shownReal) real / \(w.shownGenerated) generated) | Cadence p95 \(Self.percentile(intervals)) | App pipeline delay p95 \(Self.percentile(w.realDelays))"
+        previousSummary = summary
+        return summary
+    }
+
+    private static func rate(_ count: Int, _ seconds: Double) -> String {
+        String(format: "%.1f", Double(count) / seconds)
+    }
+
+    private static func percentile(_ values: [Double]) -> String {
+        let intervals = IntervalStats(values)
+        guard intervals.count > 0 else { return "n/a" }
+        return String(format: "%.1f ms", intervals.p95)
     }
 }
 
