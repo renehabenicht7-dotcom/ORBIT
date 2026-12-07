@@ -41,6 +41,31 @@ enum GTAControllerRoute: String, CaseIterable {
         defaults.string(forKey: key).flatMap(Self.init(rawValue:)) ?? .automatic
     }
 }
+enum GTASharpness: String, CaseIterable {
+    case off, automatic, stronger
+    static let key = "turbo.gtaSharpness"
+    var label: String {
+        switch self { case .off: "Aus"; case .automatic: "Auto"; case .stronger: "Mehr" }
+    }
+    func amount(base: Int) -> Int {
+        switch self {
+        case .off: 0
+        case .automatic: min(10, max(0, base))
+        case .stronger: min(10, max(0, base) + 2)
+        }
+    }
+    static func saved(in defaults: UserDefaults = .standard) -> Self {
+        defaults.string(forKey: key).flatMap(Self.init(rawValue:)) ?? .automatic
+    }
+}
+
+enum GTAPictureTuning {
+    static let pacingKey = "turbo.gtaPacing"
+    static func pacingEnabled(requested: Bool, usesGeneratedFrames: Bool) -> Bool {
+        requested && !usesGeneratedFrames
+    }
+}
+
 #endif
 
 /// One Remote Play / xCloud session. Port of Greenlight's stream page + streammanager + player flow.
@@ -618,10 +643,17 @@ final class StreamSession: ObservableObject {
             renderer?.frameCounter.enabled = true
             renderer?.turboDiagnosticsEnabled = true
             renderer?.deband = true
+            #if os(iOS)
+            renderer?.sharpness = GTASharpness.saved().amount(base: profile.sharpness)
+            renderer?.framePacing = GTAPictureTuning.pacingEnabled(
+                requested: UserDefaults.standard.bool(forKey: GTAPictureTuning.pacingKey),
+                usesGeneratedFrames: !gtaComparisonBypass)
+            #else
             renderer?.sharpness = profile.sharpness
+            renderer?.framePacing = false
+            #endif
             renderer?.ambient = false
             renderer?.edr = profile.edr
-            renderer?.framePacing = false
             renderer?.chromaUpsampling = true
             return
         }
