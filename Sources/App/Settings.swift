@@ -24,6 +24,15 @@ enum StreamQuality: String, CaseIterable, Identifiable, Codable {
     }
 }
 
+/// Remote Play identifies the console, not the game it is currently running.
+enum TurboGameProfile: String {
+    case gtaVISeriesS
+
+    var title: String { "GTA VI · Xbox Series S" }
+    var streamQuality: StreamQuality { .p1080 }
+    var interpolation: FrameGeneration { .turbo }
+}
+
 enum ScalingMode: String, CaseIterable, Identifiable, Codable {
     case fit, zoom, stretch
     var id: String { rawValue }

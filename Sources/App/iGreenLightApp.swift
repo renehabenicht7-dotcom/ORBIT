@@ -1,6 +1,9 @@
 import SwiftUI
 #if os(macOS)
 import AppKit
+#elseif os(iOS)
+import MetalKit
+import UIKit
 #endif
 
 @main
@@ -205,3 +208,154 @@ final class LibraryModel: ObservableObject {
         }
     }
 }
+
+
+#if os(iOS)
+/// Routes the one stream drawable between the phone and the noninteractive external window.
+@MainActor
+final class TurboExternalVideo {
+    static let shared = TurboExternalVideo()
+    nonisolated static let settingKey = "turbo.externalVideo"
+    private weak var phone: TurboVideoHostController?
+    private weak var externalWindow: UIWindow?
+    private var videoView: MTKView?
+    private weak var renderer: MetalVideoRenderer?
+    private var enabled = false
+    private var phoneAnchorY: Double = 0.5
+
+    func bind(_ controller: TurboVideoHostController, renderer: MetalVideoRenderer, enabled: Bool, pinToTop: Bool) {
+        if self.renderer !== renderer || phone !== controller {
+            self.videoView?.isPaused = true
+            self.videoView?.delegate = nil
+            self.videoView?.removeFromSuperview()
+            self.videoView = MTKView()
+            self.renderer = renderer
+            self.phone = controller
+        }
+        self.enabled = enabled
+        self.phoneAnchorY = pinToTop ? 0 : 0.5
+        route()
+    }
+
+    func unbind(_ controller: TurboVideoHostController) {
+        guard phone === controller else { return }
+        videoView?.isPaused = true
+        videoView?.delegate = nil
+        videoView?.removeFromSuperview()
+        videoView = nil
+        renderer = nil
+        phone = nil
+        enabled = false
+        route()
+    }
+
+    func connect(_ window: UIWindow) {
+        if externalWindow !== window { externalWindow?.isHidden = true }
+        externalWindow = window
+        route()
+    }
+
+    func disconnect(_ window: UIWindow) {
+        guard externalWindow === window else { return }
+        externalWindow = nil
+        route()
+    }
+
+    private func route() {
+        let local = phone?.view
+        let external = enabled && local != nil && videoView != nil ? externalWindow?.rootViewController?.view : nil
+        externalWindow?.isHidden = external == nil
+        phone?.externalIndicator.isHidden = external == nil
+        guard let renderer, let videoView, let destination = external ?? local else { return }
+        renderer.pictureAnchorY = external == nil ? phoneAnchorY : 0.5
+        guard videoView.superview !== destination else { return }
+        videoView.isPaused = true
+        videoView.removeFromSuperview()
+        videoView.frame = destination.bounds
+        videoView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        videoView.isUserInteractionEnabled = false
+        destination.insertSubview(videoView, at: 0)
+        renderer.configure(videoView)
+        if external != nil {
+            // The system negotiates HDMI timing; never request a faster draw tick than the display supports.
+            let maximum = externalWindow?.windowScene?.screen.maximumFramesPerSecond ?? 60
+            videoView.preferredFramesPerSecond = maximum > 0 ? min(60, maximum) : 60
+        }
+        videoView.isPaused = false
+    }
+}
+
+@MainActor
+final class TurboExternalDisplaySceneDelegate: UIResponder, UIWindowSceneDelegate {
+    var window: UIWindow?
+
+    func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
+        guard session.role == .windowExternalDisplayNonInteractive, let screenScene = scene as? UIWindowScene else { return }
+        let root = UIViewController()
+        root.view.backgroundColor = .black
+        let window = UIWindow(windowScene: screenScene)
+        window.rootViewController = root
+        self.window = window
+        // Never make this window key: controller and touch input belong to the phone.
+        TurboExternalVideo.shared.connect(window)
+    }
+
+    func sceneDidDisconnect(_ scene: UIScene) {
+        guard let window else { return }
+        TurboExternalVideo.shared.disconnect(window)
+        window.isHidden = true
+        self.window = nil
+    }
+}
+
+@MainActor
+final class TurboVideoHostController: UIViewController {
+    let externalIndicator = UILabel()
+
+    #if compiler(>=6.4)
+    // Xcode 27 ships Swift 6.4 and the new scene-accessory API. Older SDKs use the scene manifest.
+    private var accessoryRegistration: AnyObject?
+    #endif
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.isUserInteractionEnabled = false
+        externalIndicator.text = NSLocalizedString("Game picture on external display", comment: "External game display status")
+        externalIndicator.textColor = .lightGray
+        externalIndicator.textAlignment = .center
+        externalIndicator.numberOfLines = 0
+        externalIndicator.isHidden = true
+        externalIndicator.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(externalIndicator)
+        NSLayoutConstraint.activate([
+            externalIndicator.centerXAnchor.constraint(equalTo: view.safeAreaLayoutGuide.centerXAnchor),
+            externalIndicator.centerYAnchor.constraint(equalTo: view.safeAreaLayoutGuide.centerYAnchor),
+            externalIndicator.leadingAnchor.constraint(greaterThanOrEqualTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12),
+            externalIndicator.trailingAnchor.constraint(lessThanOrEqualTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -12),
+        ])
+    }
+
+    func setExternalAccessoryEnabled(_ enabled: Bool) {
+        #if compiler(>=6.4)
+        if #available(iOS 27, *) {
+            if let registration = accessoryRegistration as? UISceneAccessoryRegistration {
+                registration.isEnabled = enabled
+            } else if enabled {
+                let configuration = UISceneConfiguration()
+                configuration.delegateClass = TurboExternalDisplaySceneDelegate.self
+                accessoryRegistration = registerSceneAccessory(.externalNonInteractive(sceneConfiguration: configuration))
+            }
+        }
+        #endif
+    }
+
+    func releaseExternalAccessory() {
+        #if compiler(>=6.4)
+        if #available(iOS 27, *), let registration = accessoryRegistration as? UISceneAccessoryRegistration {
+            unregisterSceneAccessory(registration)
+            accessoryRegistration = nil
+        }
+        #endif
+    }
+}
+#endif
