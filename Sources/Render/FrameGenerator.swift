@@ -117,6 +117,8 @@ final class FrameGenerator: @unchecked Sendable {
     private let lock = NSLock()
     private var currentMode: FrameGeneration = .off
     private var deliveryEpoch = FrameDeliveryEpoch()
+    private var workWatchdog = FrameWorkWatchdog()
+    private static let bypassStatus = "interpolator stalled; passing through real frames"
     private var currentStatus = "off"
     private var keepsAwake = true
     private var isSuspended = false
@@ -188,7 +190,7 @@ final class FrameGenerator: @unchecked Sendable {
             if newValue != currentMode {
                 currentMode = newValue
                 invalidateDeliveryLocked(resetModel: true)
-                currentStatus = newValue == .off ? "off" : "starting"
+                currentStatus = newValue == .off ? "off" : (workWatchdog.bypass ? Self.bypassStatus : "starting")
             }
             lock.unlock()
             emitLock.unlock()
@@ -200,6 +202,7 @@ final class FrameGenerator: @unchecked Sendable {
         deliveryEpoch.invalidate()
         scheduled.removeAll()
         backlog = 0
+        workWatchdog.discardPending()
         awake?.stop()
         queue.async { [weak self] in self?.forget(resetModel: resetModel) }
     }
@@ -219,7 +222,9 @@ final class FrameGenerator: @unchecked Sendable {
             if newValue != isSuspended {
                 isSuspended = newValue
                 invalidateDeliveryLocked(resetModel: false)
-                if currentMode != .off { currentStatus = newValue ? "paused in background" : "starting" }
+                if currentMode != .off {
+                    currentStatus = newValue ? "paused in background" : (workWatchdog.bypass ? Self.bypassStatus : "starting")
+                }
             }
             lock.unlock()
             emitLock.unlock()
@@ -235,19 +240,45 @@ final class FrameGenerator: @unchecked Sendable {
         push(frame, rtp: rtp, at: time, change: watch.change(to: (frame.buffer as? RTCCVPixelBuffer)?.pixelBuffer))
     }
 
-    /// The caller can submit the same real frame directly if interpolation was switched off after its snapshot.
+    /// A rejected frame must be submitted directly, including when the generation queue stopped making progress.
     @discardableResult
     func push(_ frame: RTCVideoFrame, rtp: UInt32, at time: CFTimeInterval, change: LumaChange?) -> Bool {
         lock.lock()
-        defer { lock.unlock() }
-        guard currentMode != .off else { return false }
+        guard currentMode != .off, !isSuspended, !workWatchdog.bypass else { lock.unlock(); return false }
+        let now = CACurrentMediaTime()
+        if workWatchdog.stalled(at: now) {
+            lock.unlock()
+            // Match the publisher's lock order. Invalidate before returning false so old
+            // queued or timer-driven outputs cannot overtake the renderer's direct frames.
+            emitLock.lock()
+            lock.lock()
+            if currentMode != .off, !isSuspended, workWatchdog.tripIfStalled(at: CACurrentMediaTime()) {
+                invalidateDeliveryLocked(resetModel: true)
+                currentStatus = Self.bypassStatus
+            }
+            let routeDirect = currentMode == .off || isSuspended || workWatchdog.bypass
+            if !routeDirect {
+                // A completion or mode change won the race. Keep the current generation route.
+                enqueueLocked(frame, rtp: rtp, at: time, change: change, now: CACurrentMediaTime())
+            }
+            lock.unlock()
+            emitLock.unlock()
+            return !routeDirect
+        }
+        enqueueLocked(frame, rtp: rtp, at: time, change: change, now: now)
+        lock.unlock()
+        return true
+    }
+
+    /// Called only with lock held after checking the route.
+    private func enqueueLocked(_ frame: RTCVideoFrame, rtp: UInt32, at time: CFTimeInterval, change: LumaChange?, now: CFTimeInterval) {
         let epoch = deliveryEpoch.current
+        workWatchdog.queued(at: now)
         backlog += 1
         let behind = backlog > 2
         // Turbo warms only in short bursts after measured slow work, not for each decoded frame.
-        if keepsAwake && !isSuspended && currentMode != .turbo && engineNote.isEmpty { awake?.stay() }
+        if keepsAwake && currentMode != .turbo && engineNote.isEmpty { awake?.stay() }
         queue.async { [weak self] in self?.handle(frame, rtp: rtp, at: time, change: change, behind: behind, epoch: epoch) }
-        return true
     }
 
     private func setStatus(_ text: String, epoch: UInt64) {
@@ -346,6 +377,9 @@ final class FrameGenerator: @unchecked Sendable {
         // A pool of its own: the queue is never idle while a stream runs, and what is autoreleased here
         // (frames, textures, command buffers) would otherwise wait for a drain that doesn't come.
         autoreleasepool { handleFrame(frame, rtp: rtp, at: time, change: change, behind: behind, epoch: epoch) }
+        lock.lock()
+        if deliveryEpoch.accepts(epoch) { workWatchdog.finished(at: CACurrentMediaTime()) }
+        lock.unlock()
     }
 
     /// Switched on, it generates: there is no rate the game has to run at and nothing that switches it off.

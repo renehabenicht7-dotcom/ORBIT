@@ -56,6 +56,47 @@ final class FrameCallbackWait: @unchecked Sendable {
 }
 // END FRAME CALLBACK WAIT
 
+// BEGIN FRAME WORK WATCHDOG
+/// Tracks forward progress of the serial generation queue from the decoder side.
+/// Once it stalls, do not feed it again in the same renderer (it may still be blocked).
+struct FrameWorkWatchdog {
+    static let stallSeconds = 0.25
+    private(set) var bypass = false
+    private var pending = 0
+    private var progressAt: Double?
+
+    mutating func queued(at now: Double) {
+        guard !bypass else { return }
+        if pending == 0 { progressAt = now }
+        pending += 1
+    }
+
+    mutating func finished(at now: Double) {
+        guard pending > 0 else { return }
+        pending -= 1
+        progressAt = pending > 0 ? now : nil
+    }
+
+    func stalled(at now: Double) -> Bool {
+        guard !bypass, let progressAt else { return false }
+        return now - progressAt >= Self.stallSeconds
+    }
+
+    mutating func tripIfStalled(at now: Double) -> Bool {
+        guard stalled(at: now) else { return false }
+        bypass = true
+        discardPending()
+        return true
+    }
+
+    /// Mode/lifecycle invalidation clears pending work, but cannot repair a blocked queue.
+    mutating func discardPending() {
+        pending = 0
+        progressAt = nil
+    }
+}
+// END FRAME WORK WATCHDOG
+
 // BEGIN FRAME DELIVERY EPOCH
 /// A frame admitted before a mode or lifecycle change must not reach the new path.
 /// Access is serialized by the owning generator's existing lock.
