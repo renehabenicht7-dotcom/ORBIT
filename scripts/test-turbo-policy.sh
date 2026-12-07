@@ -8,6 +8,7 @@ source=Sources/Render/FrameGeneration.swift
 {
   echo 'import Foundation'
   sed -n '/^enum FrameGeneration:/,/^}/p' "$source"
+  sed -n '/^\/\/ BEGIN FRAME DELIVERY EPOCH/,/^\/\/ END FRAME DELIVERY EPOCH/p' "$source"
   sed -n '/^\/\/ BEGIN TURBO POLICY/,/^\/\/ END TURBO POLICY/p' "$source"
   cat <<'SWIFT'
 func check(_ condition: @autoclosure () -> Bool, _ why: String) {
@@ -36,7 +37,16 @@ governor.recordCadence(rtp: rtp, repeated: true)
 check(governor.route(at: 2, pressure: .normal) == .interpolate(.fast), "a repeated 30 fps stream re-enables interpolation")
 governor.recordCadence(rtp: rtp &+ 50_000, repeated: false)
 check(governor.route(at: 3, pressure: .normal) == .interpolate(.fast), "a stream timestamp jump clears cadence evidence")
-print("Turbo policy: 11 checks passed")
+var delivery = FrameDeliveryEpoch()
+let reservedBeforeSwitch = delivery.current
+check(delivery.accepts(reservedBeforeSwitch), "same-mode frames remain valid")
+delivery.invalidate()
+let reservedBeforePause = delivery.current
+check(!delivery.accepts(reservedBeforeSwitch) && delivery.accepts(reservedBeforePause), "switch rejects already running old frame")
+delivery.invalidate()
+delivery.invalidate()
+check(!delivery.accepts(reservedBeforePause) && delivery.accepts(delivery.current), "suspend and resume cannot revive prior frames")
+print("Turbo policy and delivery: 14 checks passed")
 SWIFT
 } > "$temp/main.swift"
 "${SWIFTC:-swiftc}" "$temp/main.swift" -o "$temp/test-turbo"
