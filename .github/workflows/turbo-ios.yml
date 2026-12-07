@@ -2,6 +2,9 @@ name: Turbo iOS (unsigned)
 
 on:
   workflow_dispatch:
+  push:
+    branches: ["dev/r02-stability"]
+    paths: [".github/workflows/turbo-ios.yml"]
 
 permissions:
   contents: read
@@ -12,7 +15,7 @@ concurrency:
 
 jobs:
   unsigned-ipa:
-    if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' || github.event.head_commit.message == 'Build R02 stability test IPA once'
     runs-on: xcode-27
     timeout-minutes: 30
     steps:
