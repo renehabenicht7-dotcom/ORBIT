@@ -21,6 +21,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          # Build the verified R02 source without including CI-only trigger changes.
           ref: 8025b57dab65e720eb7b979c6b76c30833dfaca9
           persist-credentials: false
 
