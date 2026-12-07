@@ -9,6 +9,7 @@ source=Sources/Render/FrameGeneration.swift
   echo 'import Foundation'
   sed -n '/^enum FrameGeneration:/,/^}/p' "$source"
   sed -n '/^\/\/ BEGIN FRAME CALLBACK WAIT/,/^\/\/ END FRAME CALLBACK WAIT/p' "$source"
+  sed -n '/^\/\/ BEGIN FRAME WORK WATCHDOG/,/^\/\/ END FRAME WORK WATCHDOG/p' "$source"
   sed -n '/^\/\/ BEGIN FRAME DELIVERY EPOCH/,/^\/\/ END FRAME DELIVERY EPOCH/p' "$source"
   sed -n '/^\/\/ BEGIN TURBO POLICY/,/^\/\/ END TURBO POLICY/p' "$source"
   cat <<'SWIFT'
@@ -82,7 +83,35 @@ freshFinish(nil)
 let absent = FrameCallbackWait()
 _ = absent.submit()
 check(absent.wait(until: .now()) == .timedOut, "never delivered callback does not block the caller")
-print("Turbo policy, delivery, setup and callback waits: 23 checks passed")
+var watchdog = FrameWorkWatchdog()
+check(!watchdog.stalled(at: 100), "idle is not a stall")
+watchdog.queued(at: 100)
+watchdog.queued(at: 100.125)
+check(!watchdog.stalled(at: 100.125), "normal backlog is still allowed")
+watchdog.finished(at: 100.125)
+check(!watchdog.stalled(at: 100.25), "completing work resets the progress deadline")
+watchdog.discardPending()
+check(!watchdog.stalled(at: 101), "lifecycle discards work from the previous epoch")
+
+// Block a serial worker and follow the exact watchdog/epoch decisions on the decoder side.
+let worker = DispatchQueue(label: "framegen-blocked-test")
+let blocked = DispatchSemaphore(value: 0), unblock = DispatchSemaphore(value: 0)
+worker.async { blocked.signal(); unblock.wait() }
+check(blocked.wait(timeout: .now() + .seconds(1)) == .success, "worker is held during decoder decisions")
+var frameEpoch = FrameDeliveryEpoch()
+let slowTicket = frameEpoch.current
+watchdog.queued(at: 200)
+watchdog.queued(at: 200.125)
+check(watchdog.tripIfStalled(at: 200.25), "decoder trips while the worker is still blocked")
+frameEpoch.invalidate()
+watchdog.discardPending()
+check(watchdog.bypass, "another original frame must take the direct route")
+check(!frameEpoch.accepts(slowTicket), "blocked worker cannot later publish old frames")
+watchdog.finished(at: 201)
+check(watchdog.bypass && !watchdog.tripIfStalled(at: 202), "late completion cannot re-enable the stalled worker")
+unblock.signal()
+worker.sync {}
+print("Turbo policy, delivery, setup, callback waits and stall bypass: 32 checks passed")
 SWIFT
 } > "$temp/main.swift"
 "${SWIFTC:-swiftc}" "$temp/main.swift" -o "$temp/test-turbo"
