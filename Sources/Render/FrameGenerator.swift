@@ -497,10 +497,10 @@ final class FrameGenerator: @unchecked Sendable {
         // made together.
         let began = CACurrentMediaTime()
         let backs = Array(stride(from: min(slots - 1, depth), through: 1, by: -1))
-        let pictures: [CVPixelBuffer], plan: FrameGenPlan
+        let pictures: [CVPixelBuffer], plan: FrameGenPlan, firstLiveBatch: Bool
         switch engine.generate(previous: last, current: buffer, previousRTP: lastRTP, currentRTP: rtp, mode: mode,
                                phases: backs.map { Float(1 - Double($0) * Double(FrameCadence.slot) / Double(ticks)) }) {
-        case .frames(let p, let q): pictures = p; plan = q
+        case .frames(let p, let q, let first): pictures = p; plan = q; firstLiveBatch = first
         case .unavailable(let why): skip(why); pass(real, at: due, epoch: epoch); return
         }
         let completed = CACurrentMediaTime()
@@ -521,7 +521,11 @@ final class FrameGenerator: @unchecked Sendable {
         pass(real, at: due, epoch: epoch)
         let ms = (completed - began) * 1000
         if selectedMode == .turbo {
-            turboGovernor.record(milliseconds: ms, at: completed)
+            if firstLiveBatch {
+                log("FrameGen", "First live batch excluded from sustained Turbo load: \(String(format: "%.1f", ms)) ms")
+            } else {
+                turboGovernor.record(milliseconds: ms, at: completed)
+            }
             if (8...12).contains(ms), completed - turboWarmAt > 0.5,
                Self.turboPressure() == .normal {
                 lock.lock()
@@ -568,6 +572,18 @@ final class FrameGenerator: @unchecked Sendable {
     }
 }
 
+// BEGIN FRAME MODEL WARMUP
+/// One warm-up sample per actual VideoToolbox session, not per route toggle or log line.
+struct FrameModelWarmup {
+    private var isFirst = true
+
+    mutating func recordSuccessfulBatch() -> Bool {
+        defer { isFirst = false }
+        return isFirst
+    }
+}
+// END FRAME MODEL WARMUP
+
 #if !targetEnvironment(simulator)
 /// The GPU side of `FrameGenerator`: cuts two frames into the plan's tiles, has VideoToolbox interpolate each
 /// tile and puts the result together at the frames' own size and format. Used from one queue at a time.
@@ -586,6 +602,7 @@ final class FrameInterpolationEngine: @unchecked Sendable {
     private final class Session {
         let key: Key
         var processors: [VTFrameProcessor] = []
+        var warmup = FrameModelWarmup()
         var sourcePool: CVPixelBufferPool?, destinationPool: CVPixelBufferPool?, outputPool: CVPixelBufferPool?
         init(key: Key) { self.key = key }
 
@@ -640,13 +657,13 @@ final class FrameInterpolationEngine: @unchecked Sendable {
     /// size. Blocks until the GPU is done. `.unavailable` while the model loads, and when it can't be done.
     func generate(previous: CVPixelBuffer, current: CVPixelBuffer, previousRTP: UInt32, currentRTP: UInt32, mode: FrameGeneration, phase: Float = 0.5) -> Result {
         switch generate(previous: previous, current: current, previousRTP: previousRTP, currentRTP: currentRTP, mode: mode, phases: [phase]) {
-        case .frames(let pictures, let plan): return .frame(pictures[0], plan)
+        case .frames(let pictures, let plan, _): return .frame(pictures[0], plan)
         case .unavailable(let why): return .unavailable(why)
         }
     }
 
     enum Results {
-        case frames([CVPixelBuffer], FrameGenPlan)
+        case frames([CVPixelBuffer], FrameGenPlan, firstLiveBatch: Bool)
         case unavailable(String)
     }
 
@@ -762,7 +779,7 @@ final class FrameInterpolationEngine: @unchecked Sendable {
                   kCVImageBufferChromaLocationTopFieldKey, kCVImageBufferChromaLocationBottomFieldKey] {
             if let v = CVBufferCopyAttachment(current, k, nil) { for output in outputs { CVBufferSetAttachment(output, k, v, .shouldPropagate) } }
         }
-        return .frames(outputs, plan)
+        return .frames(outputs, plan, firstLiveBatch: s.warmup.recordSuccessfulBatch())
     }
 
     /// Called only on the generation queue, after the last bounded wait.
