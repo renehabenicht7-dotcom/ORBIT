@@ -89,7 +89,13 @@ struct StreamView: View {
     @ObservedObject var session: StreamSession
     var onRetry: (() -> Void)? = nil
     var isRetrying = false
+    @State private var diagnosis: ConnectionDiagnosis?
     @State private var showConnectionHelp = false
+
+    private func openConnectionHelp() {
+        diagnosis = session.connectionDiagnosis()
+        showConnectionHelp = true
+    }
     @EnvironmentObject var settings: AppSettings
     @Environment(\.dismiss) private var dismiss
     @State private var showStats = AppSettings.shared.showStats
@@ -120,7 +126,9 @@ struct StreamView: View {
     var body: some View {
         platformBehaviour(pictureSettingsBehaviour(settingsBehaviour(inputBehaviour(layers))))
             .sheet(isPresented: $showConnectionHelp) {
-                connectionHelp
+                if let diagnosis {
+                    ConnectionDiagnosisView(report: diagnosis, close: { showConnectionHelp = false })
+                }
             }
     }
 
@@ -278,9 +286,9 @@ struct StreamView: View {
 
     private var streamMenu: StreamMenu {
         #if os(iOS)
-        StreamMenu(session: session, isOpen: $menuOpen, showStats: $showStats, gtaReport: gtaDiagnosticReport, touchControls: $touchControls)
+        StreamMenu(session: session, isOpen: $menuOpen, showStats: $showStats, gtaReport: gtaDiagnosticReport, openConnectionHelp: openConnectionHelp, touchControls: $touchControls)
         #else
-        StreamMenu(session: session, isOpen: $menuOpen, showStats: $showStats, gtaReport: gtaDiagnosticReport)
+        StreamMenu(session: session, isOpen: $menuOpen, showStats: $showStats, gtaReport: gtaDiagnosticReport, openConnectionHelp: openConnectionHelp)
         #endif
     }
 
@@ -484,36 +492,11 @@ struct StreamView: View {
                 }
                 HStack {
                     XboxButton(id: "stream-connection-help", title: "Verbindungshilfe", prominent: false) {
-                        showConnectionHelp = true
+                        openConnectionHelp()
                     }
                     XboxButton(id: "stream-close", title: "Schließen", prominent: false) { dismiss() }
                 }
             }
-        }
-    }
-
-    private var connectionHelp: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    if session.target.kind == .home {
-                        Label("Prüfe unter Einstellungen → Geräte und Verbindungen → Remotefunktionen, ob Remote Play aktiv ist. Starte dort den Remote-Play-Test.", systemImage: "gameconsole")
-                        Label("Teste zuerst im selben Heimnetz. Wenn möglich: Xbox per LAN-Kabel, iPhone im 5-GHz-WLAN.", systemImage: "wifi")
-                        #if os(iOS)
-                        Label("iPhone: Unter Einstellungen → Datenschutz & Sicherheit → Lokales Netzwerk iGreenLight erlauben, falls es dort angezeigt wird.", systemImage: "hand.raised")
-                        #endif
-                        Label("Wenn es daheim klappt, aber unterwegs nicht, ändere nicht gleich die Codec- oder Pufferwerte. Teste zuerst ein anderes Netz.", systemImage: "arrow.triangle.branch")
-                    } else {
-                        Label("Prüfe, ob Cloud Gaming mit deinem Xbox-Konto funktioniert. Wenn möglich, starte das Spiel zum Vergleich im offiziellen Xbox Cloud Gaming.", systemImage: "cloud")
-                        Label("Teste bei WLAN-Aussetzern näher am Router oder in einem anderen Netz. Änderungen an der Konsole helfen bei Cloud Gaming nicht.", systemImage: "wifi")
-                    }
-                }
-                .padding(22)
-                .frame(maxWidth: 560, alignment: .leading)
-                .frame(maxWidth: .infinity, alignment: .center)
-            }
-            .navigationTitle("Verbindungshilfe")
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Fertig") { showConnectionHelp = false } } }
         }
     }
 
@@ -648,6 +631,7 @@ struct StreamMenu: View {
     @Binding var isOpen: Bool
     @Binding var showStats: Bool
     let gtaReport: String
+    let openConnectionHelp: () -> Void
     @State private var gtaDiagnosticsOpen = false
     #if os(iOS)
     @State private var advancedControls = false
@@ -739,6 +723,12 @@ struct StreamMenu: View {
                 PadScrollView {
                     VStack(spacing: 6) {
                         XboxRow(id: "menu-resume", title: "Weiterspielen", action: { isOpen = false }) { Image(systemName: "play.fill").foregroundStyle(Xbox.brightGreen) }
+                        if session.phase == .streaming {
+                            XboxRow(id: "menu-connection-check", title: "Verbindung prüfen", action: {
+                                isOpen = false
+                                openConnectionHelp()
+                            }) { Image(systemName: "waveform.path").foregroundStyle(Xbox.secondaryText) }
+                        }
                         #if os(iOS)
                         XboxChoiceRow(id: "menu-external-video", title: "TV-Ausgabe",
                                       options: StreamVideoOutput.allCases, label: \.label, selection: $videoOutput)
