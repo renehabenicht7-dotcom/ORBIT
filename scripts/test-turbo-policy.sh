@@ -100,24 +100,30 @@ for i in 1...3 {
 }
 check(warmupGovernor.route(at: 3, pressure: .normal) == .interpolate(.fast), "warm-up cannot count as a fourth slow sample")
 if !warmup.recordSuccessfulBatch() { warmupGovernor.record(milliseconds: 14, at: 4) }
-check(warmupGovernor.route(at: 4, pressure: .normal) == .interpolate(.fastest), "sustained slow batches still reduce the load")
+let cooldown = TurboFrameGovernor.Route.passthrough("interpolation cooling down at fixed resolution")
+check(warmupGovernor.route(at: 4, pressure: .normal) == cooldown, "sustained slow batches pause instead of swapping models")
 var replacement = FrameModelWarmup()
 check(replacement.recordSuccessfulBatch() && !replacement.recordSuccessfulBatch(), "a replacement model gets exactly one warm-up sample")
 check(warmupGovernor.route(at: 4, pressure: .critical) == .passthrough("thermal protection"), "heat protection unchanged")
 print("Turbo warm-up: first model sample filtered; real performance and heat protection preserved: PASS")
 
 var governor = TurboFrameGovernor()
-check(governor.route(at: 0, pressure: .normal) == .interpolate(.fast), "default profile")
+check(governor.route(at: 0, pressure: .normal) == .interpolate(.fast), "fixed 720p model")
 for i in 1...4 { governor.record(milliseconds: 14, at: Double(i)) }
-check(governor.route(at: 5, pressure: .normal) == .interpolate(.fastest), "sustained slow batches lower the profile")
-for _ in 1...60 { governor.record(milliseconds: 6, at: 20) }
-check(governor.route(at: 33, pressure: .normal) == .interpolate(.fastest), "cooldown prevents oscillation")
-check(governor.route(at: 34, pressure: .normal) == .interpolate(.fast), "sustained recovery restores profile")
+check(governor.route(at: 5, pressure: .normal) == cooldown, "sustained slow batches pause")
+check(governor.route(at: 8.999, pressure: .normal) == cooldown, "no immediate retry")
+check(governor.route(at: 9, pressure: .normal) == .interpolate(.fast), "retry uses the unchanged model")
 check(governor.route(at: 35, pressure: .critical) == .passthrough("thermal protection"), "critical heat bypasses the interpolator")
-check(governor.route(at: 36, pressure: .normal) == .interpolate(.fastest), "after a thermal stop, resume at lower quality")
+check(governor.route(at: 36, pressure: .normal) == cooldown, "heat must subside before retry")
+check(governor.route(at: 40, pressure: .normal) == .interpolate(.fast), "thermal recovery retains resolution")
+check(governor.route(at: 41, pressure: .elevated) == .passthrough("thermal protection"), "elevated temperature pauses without a smaller model")
 governor = TurboFrameGovernor()
 governor.recordBacklog(at: 1)
-check(governor.route(at: 1, pressure: .normal) == .interpolate(.fastest), "backlog lowers quality")
+check(governor.route(at: 1, pressure: .normal) == cooldown, "backlog pauses without a lower model")
+check(governor.route(at: 6, pressure: .normal) == .interpolate(.fast), "retry after queue pressure keeps 720p")
+check(TurboPendingFramePriority.offer(pendingIsGenerated: false, incomingIsGenerated: false, protectsOriginals: true, pendingRepeat: false, incomingRepeat: true) == .keepOriginal, "a known repeat cannot displace a known new Xbox frame")
+check(TurboPendingFramePriority.offer(pendingIsGenerated: false, incomingIsGenerated: false, protectsOriginals: true, pendingRepeat: false, incomingRepeat: nil) == .replace, "unclassified Xbox frames are not treated as repeats")
+check(TurboPendingFramePriority.offer(pendingIsGenerated: false, incomingIsGenerated: false, protectsOriginals: true, pendingRepeat: true, incomingRepeat: false) == .replace, "new Xbox content supersedes a repeat")
 var rtp = UInt32.max - 500
 governor = TurboFrameGovernor()
 for _ in 0...24 { governor.recordCadence(rtp: rtp, repeated: false); rtp &+= 1500 }
