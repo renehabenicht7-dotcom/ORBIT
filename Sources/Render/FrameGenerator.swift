@@ -149,6 +149,13 @@ final class FrameGenerator: @unchecked Sendable {
     private var generating = false
     private var averageMs = 0.0
     private var generatedCount = 0
+    private struct DeadlineKey: Equatable {
+        let mode: FrameGeneration
+        let width, height: Int
+        let pixelFormat: OSType
+    }
+    private var turboDeadline = TurboInterpolationDeadline()
+    private var turboDeadlineKey: DeadlineKey?
     private var turboGovernor = TurboFrameGovernor()
     private var turboEffectiveMode: FrameGeneration?
     private var turboWarmAt = -Double.infinity
@@ -301,6 +308,7 @@ final class FrameGenerator: @unchecked Sendable {
         turboGovernor = TurboFrameGovernor()
         turboEffectiveMode = nil
         turboWarmAt = -.infinity
+        turboDeadline = TurboInterpolationDeadline(); turboDeadlineKey = nil
         turboProduced = 0; turboDiscarded = 0
         #if !targetEnvironment(simulator)
         if resetModel, #available(macOS 26.0, iOS 26.0, *) { (engineBox as? FrameInterpolationEngine)?.reset() }
@@ -496,7 +504,22 @@ final class FrameGenerator: @unchecked Sendable {
         // The pictures of the stream frames before this one, as many as there is room for, the earliest first,
         // made together.
         let began = CACurrentMediaTime()
-        let backs = Array(stride(from: min(slots - 1, depth), through: 1, by: -1))
+        var backs = Array(stride(from: min(slots - 1, depth), through: 1, by: -1))
+        if selectedMode == .turbo {
+            let key = DeadlineKey(mode: mode, width: CVPixelBufferGetWidth(buffer),
+                                  height: CVPixelBufferGetHeight(buffer), pixelFormat: CVPixelBufferGetPixelFormatType(buffer))
+            if turboDeadlineKey != key {
+                turboDeadlineKey = key
+                turboDeadline = TurboInterpolationDeadline()
+            }
+            let eligible = turboDeadline.slots(backs, now: began, originalDue: due, spacing: half)
+            if eligible.count < backs.count {
+                turboDiscarded += backs.count - eligible.count
+                skip("preflight: interpolation deadline")
+            }
+            backs = eligible
+            guard !backs.isEmpty else { pass(real, at: due, epoch: epoch); return }
+        }
         let pictures: [CVPixelBuffer], plan: FrameGenPlan, firstLiveBatch: Bool
         switch engine.generate(previous: last, current: buffer, previousRTP: lastRTP, currentRTP: rtp, mode: mode,
                                phases: backs.map { Float(1 - Double($0) * Double(FrameCadence.slot) / Double(ticks)) }) {
@@ -525,6 +548,7 @@ final class FrameGenerator: @unchecked Sendable {
                 log("FrameGen", "First live batch excluded from sustained Turbo load: \(String(format: "%.1f", ms)) ms")
             } else {
                 turboGovernor.record(milliseconds: ms, at: completed)
+                turboDeadline.record(seconds: completed - began, at: completed)
             }
             if (8...12).contains(ms), completed - turboWarmAt > 0.5,
                Self.turboPressure() == .normal {
@@ -571,6 +595,45 @@ final class FrameGenerator: @unchecked Sendable {
         return f == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange || f == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
     }
 }
+
+// BEGIN TURBO INTERPOLATION DEADLINE
+/// Times measured around the whole workload: tile preparation, model, and GPU composition.
+/// The display's post-compute deadline check still applies if our estimate is wrong.
+struct TurboInterpolationDeadline {
+    private static let margin = 0.0015
+    private var samples: [Double] = []
+    private var expected: Double?
+    private var lastSample = -Double.infinity
+    private var lastProbe = -Double.infinity
+
+    mutating func record(seconds: Double, at now: Double) {
+        guard seconds.isFinite, seconds > 0, now.isFinite else { return }
+        samples.append(seconds)
+        if samples.count > 16 { samples.removeFirst() }
+        lastSample = now
+        // Cache an upper estimate, not the fastest of the recent runs.
+        if samples.count >= 3 {
+            let ordered = samples.sorted()
+            expected = ordered[(9 * ordered.count - 1) / 10]
+        }
+    }
+
+    mutating func slots(_ candidates: [Int], now: Double, originalDue: Double, spacing: Double) -> [Int] {
+        guard let expected else { return candidates }  // Model setup/initial timing unchanged.
+        let usable = candidates.filter { originalDue - Double($0) * spacing - now >= expected + Self.margin }
+        if !usable.isEmpty { return usable }
+        // A faster device state can recover. At most one probe every two seconds, only for the
+        // last slot, and only if the previous estimate still fits before the real frame is due.
+        if now - max(lastSample, lastProbe) >= 2, let last = candidates.last,
+           originalDue - Double(last) * spacing - now >= 0.008,
+           originalDue - now >= expected + Self.margin {
+            lastProbe = now
+            return [last]
+        }
+        return []
+    }
+}
+// END TURBO INTERPOLATION DEADLINE
 
 // BEGIN FRAME MODEL WARMUP
 /// One warm-up sample per actual VideoToolbox session, not per route toggle or log line.
