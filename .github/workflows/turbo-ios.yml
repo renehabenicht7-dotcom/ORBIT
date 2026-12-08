@@ -78,6 +78,8 @@ jobs:
               assert info["CFBundleIdentifier"] == "app.igreenlight.turbo", info["CFBundleIdentifier"]
               assert info["MinimumOSVersion"] == "18.0", info["MinimumOSVersion"]
               executable = root + info["CFBundleExecutable"]
+              assert info["CFBundleDisplayName"] == "ORBIT Play"
+              assert info["CFBundleShortVersionString"] == "0.7.9"
               paths = archive.namelist()
               import json
               model_dir = root + "OrbitNeural/"
@@ -136,7 +138,7 @@ jobs:
         timeout-minutes: 8
         run: |
           set -euo pipefail
-          udid=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; devices=json.load(sys.stdin)["devices"]; print(next((d["udid"] for os,items in reversed(list(devices.items())) if "iOS" in os for d in items if d["name"].startswith("iPhone")), ""))')
+          udid=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; devices=json.load(sys.stdin)["devices"]; iphones=[d for os,items in reversed(list(devices.items())) if "iOS" in os for d in items if d["name"].startswith("iPhone")]; print(next((d["udid"] for d in iphones if "Duo" not in d["name"]), iphones[0]["udid"] if iphones else ""))')
           if [ -z "$udid" ]; then
             echo "No iPhone simulator runtime; no native screenshots."
             exit 0
@@ -158,6 +160,10 @@ jobs:
           xcrun simctl launch --terminate-running-process "$udid" app.igreenlight.turbo --ui-demo --orbit-preview-providers
           sleep 4
           xcrun simctl io "$udid" screenshot --display=1 "$shots/ORBIT-Play-Anbieter.png"
+          xcrun simctl launch --terminate-running-process "$udid" app.igreenlight.turbo --ui-demo --orbit-preview-settings
+          sleep 4
+          xcrun simctl io "$udid" screenshot --display=1 "$shots/ORBIT-Play-Einstellungen.png"
+
 
       - uses: actions/upload-artifact@v4
         with:
