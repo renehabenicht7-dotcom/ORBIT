@@ -129,6 +129,13 @@ final class PadNavigator: ObservableObject {
         if padActive { scheduleRefocus() }
     }
 
+    /// Reveal the focus immediately when entering the handheld dashboard with a pad.
+    func activateConnectedPad() {
+        guard padConnected, !suspended else { return }
+        padActive = true
+        resetFocus()
+    }
+
     func isFocused(_ id: String) -> Bool { padActive && focus == id }
 
     /// A touch or a click: the ring goes away until the controller is used again.
