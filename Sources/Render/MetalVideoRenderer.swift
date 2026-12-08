@@ -16,10 +16,11 @@ import UIKit
 
 // BEGIN TURBO SCALE PROFILES
 enum TurboScaleTestProfile: String, CaseIterable {
-    case reference, adaptive, bilinear
+    case automatic, reference, adaptive, bilinear
 
     var label: String {
         switch self {
+        case .automatic: return "Ausgewogen"
         case .reference: return "Referenz"
         case .adaptive: return "Leicht bei kleiner Skalierung"
         case .bilinear: return "Bilinear (Vergleich)"
@@ -28,7 +29,7 @@ enum TurboScaleTestProfile: String, CaseIterable {
 
     /// The reference leaves the existing effective scaler alone.
     func skipsMetalFX(sourceW: Int, sourceH: Int, targetW: Int, targetH: Int) -> Bool {
-        guard self != .reference, sourceW > 0, sourceH > 0, targetW > 0, targetH > 0 else { return false }
+        guard self != .reference, self != .automatic, sourceW > 0, sourceH > 0, targetW > 0, targetH > 0 else { return false }
         if self == .bilinear { return true }
         return max(Double(targetW) / Double(sourceW), Double(targetH) / Double(sourceH)) < 1.25
     }
@@ -109,7 +110,8 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
         var pictureAnchorY = 0.5
         var chromaUpsampling = true
         var drawOnArrival = true
-        var scaleTestProfile: TurboScaleTestProfile = .reference
+        var scaleTestProfile: TurboScaleTestProfile = .automatic
+        var balancedScaleReduced = false
         var scaleTestEpoch: UInt64 = 0
         var effectiveUpscaler: Upscaler { upscaler.capped(by: maxUpscaler) }
     }
@@ -132,6 +134,7 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
     private var timedFrames = false
     private var requestedFrameGeneration: FrameGeneration = .off
     private var turboDisplayGuard = TurboDisplayGuard()
+    private var nearNativeScaleEligible = false
     private var paced = false
     private var pacer = FramePacer<Arrived>()
     /// When the display last showed a frame, and how long one of its refreshes is at its fastest.
@@ -251,6 +254,7 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
                 if turboDisplayGuard.protectsDisplay || pending?.generated == true { pending = nil }
                 requestedFrameGeneration = newValue
                 turboDisplayGuard = TurboDisplayGuard()
+                config.balancedScaleReduced = false
             }
             let effective: FrameGeneration = turboDisplayGuard.protectsDisplay ? .off : newValue
             lock.unlock()
@@ -268,16 +272,26 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
               let transition = turboDisplayGuard.observe(
                 seconds: window.seconds, submitted: window.realSubmitted, dropped: window.realDropped,
                 shownIntervals: window.shown.count, shownMeanMs: window.shown.mean,
-                unconfirmedIntervals: window.shownFromDrawTime, at: now
+                unconfirmedIntervals: window.shownFromDrawTime,
+                canTrimScale: nearNativeScaleEligible && config.scaleTestProfile == .automatic, at: now
               ) else { lock.unlock(); return }
-        if pending?.generated == true || pending?.presentAt != nil { pending = nil }
-        lock.unlock()
-        let protection = transition == .useOriginals
-        frameGenerator.mode = protection ? .off : .turbo
-        updatePacing()
-        log("Turbo", protection
-            ? "Display protection: original frames on display tick"
-            : "Display stable: one retry of frame generation")
+        config.balancedScaleReduced = turboDisplayGuard.trimsScale
+        switch transition {
+        case .useOriginals, .retryTurbo:
+            if pending?.generated == true || pending?.presentAt != nil { pending = nil }
+            let protection = turboDisplayGuard.protectsDisplay
+            lock.unlock()
+            frameGenerator.mode = protection ? .off : .turbo
+            updatePacing()
+            log("Turbo", protection
+                ? "Display protection: original frames on display tick"
+                : "Display stable: one retry of frame generation")
+        case .reduceNearNativeScale, .restoreScale:
+            lock.unlock()
+            log("Turbo", transition == .reduceNearNativeScale
+                ? "Balanced preset: reduce near-native scaling"
+                : "Balanced preset: restore standard scaling")
+        }
         #endif
     }
     /// Keep the GPU busy between generated frames, which makes each one two to three times faster.
@@ -827,8 +841,12 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
         let ambientSource = wantAmbient && ambientPrimed ? ambientTexture : nil
 
         var source: MTLTexture = rgb
-        let skipMetalFX = config.scaleTestProfile.skipsMetalFX(sourceW: rgb.width, sourceH: rgb.height,
-                                                             targetW: outW, targetH: outH)
+        let eligibleForBalancedTrim = upscaler == .metalFX && TurboDisplayGuard.nearNativeScale(
+            sourceW: rgb.width, sourceH: rgb.height, targetW: outW, targetH: outH
+        )
+        let automaticTrim = config.scaleTestProfile == .automatic && config.balancedScaleReduced && eligibleForBalancedTrim
+        let skipMetalFX = automaticTrim || config.scaleTestProfile.skipsMetalFX(sourceW: rgb.width, sourceH: rgb.height,
+                                                                                 targetW: outW, targetH: outH)
         if !skipMetalFX, upscaler != .off, outW >= rgb.width, outH >= rgb.height, outW * outH > rgb.width * rgb.height, outW <= 16384, outH <= 16384 {
             if let up = upscale(rgb, to: outW, outH, cmd) { source = up; metalFXActive = true } else { metalFXActive = false }
         } else { metalFXActive = false }
@@ -839,6 +857,7 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
             // What ran for this frame, not what was asked for: the ceiling and the fallbacks are already in.
             var parts: [String] = []
             if config.scaleTestEpoch > 0 { parts.append("test=\(config.scaleTestProfile.rawValue)") }
+            if automaticTrim { parts.append("balanced near-native bypass") }
             if upscaler == .videoToolbox { parts.append(vtActive ? "VT ML \(vtStatus)" : "VT ML: \(vtStatus)") }
             parts.append(metalFXActive ? "MetalFX \(rgb.width)x\(rgb.height)→\(outW)x\(outH)" : "bilinear \(rgb.width)x\(rgb.height)→\(outW)x\(outH)")
             if upscaler != config.upscaler { parts.append("capped at \(upscaler.rawValue)") }
@@ -943,7 +962,7 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
         cmd.commit()
         if frame != nil {
             frameCount += 1
-            lock.lock(); status = label; rendered = frameCount; lock.unlock()
+            lock.lock(); status = label; rendered = frameCount; nearNativeScaleEligible = eligibleForBalancedTrim; lock.unlock()
         }
         return true
     }
@@ -1621,16 +1640,26 @@ enum TurboPendingFramePriority: Equatable {
 
 /// Measured after decoding/interpolation. Protect presentation, not the network or nominal game FPS.
 struct TurboDisplayGuard {
-    enum Transition: Equatable { case useOriginals, retryTurbo }
+    enum Transition: Equatable { case useOriginals, reduceNearNativeScale, restoreScale, retryTurbo }
 
     private(set) var protectsDisplay = false
-    private var fallbackSince = 0.0
+    private(set) var trimsScale = false
+    private var stageSince = 0.0
     private var severeStreak = 0
     private var healthyStreak = 0
     private var retried = false
+    private var triedRestoringScale = false
+
+    /// A small compromise only: the 1.09× case can qualify, not 720p → 1080p.
+    static func nearNativeScale(sourceW: Int, sourceH: Int, targetW: Int, targetH: Int) -> Bool {
+        guard sourceW > 0, sourceH > 0, targetW >= sourceW, targetH >= sourceH else { return false }
+        let ratio = max(Double(targetW) / Double(sourceW), Double(targetH) / Double(sourceH))
+        return ratio > 1 && ratio <= 1.15
+    }
 
     mutating func observe(seconds: Double, submitted: Int, dropped: Int, shownIntervals: Int,
-                          shownMeanMs: Double, unconfirmedIntervals: Int, at now: Double) -> Transition? {
+                          shownMeanMs: Double, unconfirmedIntervals: Int, canTrimScale: Bool = false,
+                          at now: Double) -> Transition? {
         // Ignore suspension, missing present callbacks, and very slow source streams.
         guard (4.5...6.0).contains(seconds), Double(submitted) / seconds >= 24,
               shownIntervals - unconfirmedIntervals >= 45, unconfirmedIntervals <= shownIntervals / 10,
@@ -1638,21 +1667,31 @@ struct TurboDisplayGuard {
             severeStreak = 0; healthyStreak = 0
             return nil
         }
-        let inputFPS = Double(submitted) / seconds
-        let expectedMs = 1000 / inputFPS
+        let expectedMs = 1000 * seconds / Double(submitted)
         let loss = Double(dropped) / Double(submitted)
+        let severe = loss >= 0.25 && shownMeanMs >= max(25, expectedMs * 1.35)
+        severeStreak = severe ? min(2, severeStreak + 1) : 0
         if protectsDisplay {
-            guard !retried else { return nil } // one automatic probe per session / manual mode change
+            // Escalate only if original delivery still suffers in two full windows with no interpolation.
+            if !trimsScale, canTrimScale, severeStreak >= 2, now - stageSince >= 10 {
+                trimsScale = true; stageSince = now; severeStreak = 0; healthyStreak = 0
+                return .reduceNearNativeScale
+            }
+            guard !retried else { return nil } // do not oscillate after the Turbo retry failed
             let healthy = loss <= 0.12 && shownMeanMs <= max(21, expectedMs * 1.2)
             healthyStreak = healthy ? min(3, healthyStreak + 1) : 0
-            guard now - fallbackSince >= 20, healthyStreak >= 3 else { return nil }
+            guard now - stageSince >= 20, healthyStreak >= 3 else { return nil }
+            if trimsScale {
+                guard !triedRestoringScale else { return nil }
+                trimsScale = false; triedRestoringScale = true
+                stageSince = now; severeStreak = 0; healthyStreak = 0
+                return .restoreScale
+            }
             protectsDisplay = false; retried = true; severeStreak = 0
             return .retryTurbo
         }
-        let severe = loss >= 0.25 && shownMeanMs >= max(25, expectedMs * 1.35)
-        severeStreak = severe ? severeStreak + 1 : 0
         guard severeStreak >= 2 || (loss >= 0.40 && shownMeanMs >= max(28, expectedMs * 1.55)) else { return nil }
-        protectsDisplay = true; fallbackSince = now; healthyStreak = 0; severeStreak = 0
+        protectsDisplay = true; stageSince = now; healthyStreak = 0; severeStreak = 0
         return .useOriginals
     }
 }
