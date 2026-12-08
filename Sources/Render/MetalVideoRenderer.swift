@@ -107,6 +107,8 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
     private var wantsPacing = false
     /// Frames come from the frame generator, each with its time: always drawn as they come.
     private var timedFrames = false
+    private var requestedFrameGeneration: FrameGeneration = .off
+    private var turboDisplayGuard = TurboDisplayGuard()
     private var paced = false
     private var pacer = FramePacer<Arrived>()
     /// When the display last showed a frame, and how long one of its refreshes is at its fastest.
@@ -204,7 +206,43 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
         pending = nil
     }
     /// Experimental: show a game that runs below 60 fps at up to 60, with generated frames in between (`FrameGenerator`).
-    var frameGeneration: FrameGeneration { get { frameGenerator.mode } set { frameGenerator.mode = newValue; updatePacing() } }
+    var frameGeneration: FrameGeneration {
+        get { lock.lock(); defer { lock.unlock() }; return requestedFrameGeneration }
+        set {
+            lock.lock()
+            if requestedFrameGeneration != newValue {
+                if turboDisplayGuard.protectsDisplay || pending?.generated == true { pending = nil }
+                requestedFrameGeneration = newValue
+                turboDisplayGuard = TurboDisplayGuard()
+            }
+            let effective: FrameGeneration = turboDisplayGuard.protectsDisplay ? .off : newValue
+            lock.unlock()
+            frameGenerator.mode = effective
+            updatePacing()
+        }
+    }
+
+    /// Main display tick only. Do not hold the renderer lock while changing the generator:
+    /// its output callback needs that lock too.
+    private func protectTurboPresentation(_ window: PacingWindow, at now: CFTimeInterval) {
+        #if os(iOS) && !targetEnvironment(simulator)
+        lock.lock()
+        guard requestedFrameGeneration == .turbo, !suspended,
+              let transition = turboDisplayGuard.observe(
+                seconds: window.seconds, submitted: window.received, dropped: window.dropped,
+                shownIntervals: window.shown.count, shownMeanMs: window.shown.mean,
+                unconfirmedIntervals: window.shownFromDrawTime, at: now
+              ) else { lock.unlock(); return }
+        if pending?.generated == true || pending?.presentAt != nil { pending = nil }
+        lock.unlock()
+        let protection = transition == .useOriginals
+        frameGenerator.mode = protection ? .off : .turbo
+        updatePacing()
+        log("Turbo", protection
+            ? "Display protection: original frames on display tick"
+            : "Display stable: one retry of frame generation")
+        #endif
+    }
     /// Keep the GPU busy between generated frames, which makes each one two to three times faster.
     var frameGenerationKeepsGPUAwake: Bool { get { frameGenerator.keepGPUAwake } set { frameGenerator.keepGPUAwake = newValue } }
     /// Called (on any thread) once per new frame that reached the screen: its 90 kHz RTP timestamp, when it
@@ -227,7 +265,10 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
         lock.lock(); defer { lock.unlock() }; return smartStatus
     }
     /// Frame generation's state for the stats overlay: whether it is generating, how, and what it costs.
-    var frameGenerationStatus: String { frameGenerator.status }
+    var frameGenerationStatus: String {
+        lock.lock(); let protected = turboDisplayGuard.protectsDisplay; lock.unlock()
+        return protected ? "passthrough (Ausgabeschutz)" : frameGenerator.status
+    }
     /// The game's own frame rate and the one shown, for the counter over the picture.
     let frameCounter = FrameCounter()
     /// Decoder thread only.
@@ -418,9 +459,15 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
     }
 
     /// A frame to show, from the decoder thread or from `FrameGenerator`'s queues.
-    private func submit(_ item: Arrived, at now: CFTimeInterval) {
+    private func submit(_ frame: Arrived, at now: CFTimeInterval) {
+        var item = frame
         let rtp = item.rtp
         lock.lock()
+        if turboDisplayGuard.protectsDisplay {
+            // A callback already in flight must not reintroduce a held synthetic frame.
+            if item.generated { lock.unlock(); return }
+            item.presentAt = nil
+        }
         var overwritten = 0, wake = false
         if paced {
             pacer.enqueue(item, rtp: rtp, at: now)
@@ -435,7 +482,9 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
     }
 
     // MARK: Drawing on arrival (render queue)
-    private var drawsOnArrivalLocked: Bool { (config.drawOnArrival || timedFrames) && !paced && !suspended && layer != nil }
+    private var drawsOnArrivalLocked: Bool {
+        (config.drawOnArrival || timedFrames) && !turboDisplayGuard.protectsDisplay && !paced && !suspended && layer != nil
+    }
 
     /// With `lock` held: true when the caller has to put `drawArrivals` on the render queue.
     private func scheduleRenderLocked() -> Bool {
@@ -580,7 +629,9 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
         lock.unlock()
         // The same count in every mode, so they can be compared: display ticks, and those since the last of
         // which no new frame was drawn.
-        if let w = pacing.tick(at: tickTime, newFrame: newFrame, dropped: pacerDropped, paced: isPaced) {
+        let report = pacing.tick(at: tickTime, newFrame: newFrame, dropped: pacerDropped, paced: isPaced)
+        defer { if let report { protectTurboPresentation(report, at: tickTime) } }
+        if let w = report {
             // Close the telemetry window even when neither overlay nor export is looking at it.
             _ = turboDiagnostics.summary(at: tickTime)
             log("Pacing", "\(w.summary); stream step \(String(format: "%.2f ±%.2f ms", w.stream.mean, w.stream.sd))"
@@ -1456,6 +1507,44 @@ struct PacingWindow {
          "arrival": arrival.json, "stream": stream.json, "shown": shown.json, "shownFromDrawTime": shownFromDrawTime, "paced": paced]
     }
 }
+
+// BEGIN TURBO DISPLAY GUARD
+/// Measured after decoding/interpolation. Protect presentation, not the network or nominal game FPS.
+struct TurboDisplayGuard {
+    enum Transition: Equatable { case useOriginals, retryTurbo }
+
+    private(set) var protectsDisplay = false
+    private var fallbackSince = 0.0
+    private var severeStreak = 0
+    private var healthyStreak = 0
+    private var retried = false
+
+    mutating func observe(seconds: Double, submitted: Int, dropped: Int, shownIntervals: Int,
+                          shownMeanMs: Double, unconfirmedIntervals: Int, at now: Double) -> Transition? {
+        // Ignore suspension, missing present callbacks, and slow source streams.
+        guard (4.5...6.0).contains(seconds), Double(submitted) / seconds >= 48,
+              shownIntervals - unconfirmedIntervals >= 90, unconfirmedIntervals <= shownIntervals / 10,
+              (1...100).contains(shownMeanMs), now.isFinite else {
+            severeStreak = 0; healthyStreak = 0
+            return nil
+        }
+        let loss = Double(dropped) / Double(submitted)
+        if protectsDisplay {
+            guard !retried else { return nil } // one automatic probe per session / manual mode change
+            let healthy = loss <= 0.12 && shownMeanMs <= 21
+            healthyStreak = healthy ? min(3, healthyStreak + 1) : 0
+            guard now - fallbackSince >= 20, healthyStreak >= 3 else { return nil }
+            protectsDisplay = false; retried = true; severeStreak = 0
+            return .retryTurbo
+        }
+        let severe = loss >= 0.25 && shownMeanMs >= 25
+        severeStreak = severe ? severeStreak + 1 : 0
+        guard severeStreak >= 2 || (loss >= 0.40 && shownMeanMs >= 28) else { return nil }
+        protectsDisplay = true; fallbackSince = now; healthyStreak = 0; severeStreak = 0
+        return .useOriginals
+    }
+}
+// END TURBO DISPLAY GUARD
 
 /// Counts and times frames on their way to the screen. `arrived` is called on the decoder thread, `tick` on
 /// the display thread and `presented` wherever Metal calls back, hence the lock.
