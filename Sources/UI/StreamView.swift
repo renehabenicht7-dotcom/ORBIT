@@ -635,7 +635,7 @@ struct StreamMenu: View {
     let gtaReport: String
     let openConnectionHelp: () -> Void
     @State private var gtaDiagnosticsOpen = false
-    @State private var scaleTestProfile: TurboScaleTestProfile = .reference
+    @State private var scaleTestProfile: TurboScaleTestProfile = .automatic
     #if os(iOS)
     @State private var advancedControls = false
     @Binding var touchControls: Bool
@@ -743,11 +743,10 @@ struct StreamMenu: View {
                         }
                         #endif
                         if session.usesGTAAuto {
-                            XboxChoiceRow(id: "gta-compare", title: "Bildmodus",
-                                          options: [true, false],
-                                          label: { $0 ? "Original" : "GTA Turbo (Automatik)" },
-                                          selection: Binding(get: { session.gtaComparisonBypass },
-                                                             set: { session.setGTAComparisonBypass($0) }))
+                            Text("Bildprofil: Ausgewogen")
+                                .font(.caption)
+                                .foregroundStyle(Xbox.secondaryText)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                             XboxRow(id: "gta-controller-route", title: passive ? "Controller über App nutzen" : "Controller an Xbox nutzen", action: {
                                 session.setGTAControllerOnPhone(passive)
                                 #if os(iOS)
@@ -758,6 +757,11 @@ struct StreamMenu: View {
                                 Image(systemName: "waveform.path").foregroundStyle(Xbox.secondaryText)
                             }
                             if gtaDiagnosticsOpen {
+                                XboxChoiceRow(id: "gta-compare", title: "Zwischenbilder (nur Test)",
+                                              options: [false, true],
+                                              label: { $0 ? "Aus" : "Automatisch" },
+                                              selection: Binding(get: { session.gtaComparisonBypass },
+                                                                 set: { session.setGTAComparisonBypass($0) }))
                                 if let renderer = session.renderer {
                                     XboxChoiceRow(id: "gta-scale-test", title: "Skalierungstest",
                                                   options: TurboScaleTestProfile.allCases, label: \.label,
