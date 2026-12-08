@@ -44,8 +44,18 @@ jobs:
           xcrun coremlcompiler compile scripts/orbit-cleanvision-v1.mlmodel "$RUNNER_TEMP/orbit-coreml"
           xcrun coremlcompiler compile scripts/orbit-cleanvision-live.mlmodel "$RUNNER_TEMP/orbit-coreml"
 
-      - name: Build unsigned iPhone app
-        run: scripts/make-ipa.sh "$RUNNER_TEMP/turbo-ipa"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Prepare pinned Core ML conversion tools
+        run: |
+          python -m venv "$RUNNER_TEMP/orbit-r10-env"
+          "$RUNNER_TEMP/orbit-r10-env/bin/python" -m pip install -r scripts/orbit-neural-requirements.txt
+          echo "ORBIT_R10_PYTHON=$RUNNER_TEMP/orbit-r10-env/bin/python" >> "$GITHUB_ENV"
+
+      - name: Build unsigned iPhone app with verified local ArtCNN models
+        run: zsh scripts/make-ipa.sh "$RUNNER_TEMP/turbo-ipa"
 
       - name: Verify and name Turbo artifact
         run: |
@@ -69,6 +79,14 @@ jobs:
               assert info["MinimumOSVersion"] == "18.0", info["MinimumOSVersion"]
               executable = root + info["CFBundleExecutable"]
               paths = archive.namelist()
+              import json
+              model_dir = root + "OrbitNeural/"
+              for name in ("ArtCNN_C4F16", "ArtCNN_C4F16_DS", "ArtCNN_C4F32"):
+                  prefix = model_dir + name + ".mlmodelc/"
+                  assert any(p.startswith(prefix) and not p.endswith("/") for p in paths), prefix
+              manifest = json.loads(archive.read(model_dir + "manifest.json"))
+              assert manifest["version"] == "v1.6.2" and manifest["live_enabled"] is False
+              assert b"MIT License" in archive.read(model_dir + "LICENSE-ArtCNN.txt")
               assert executable in paths
               frameworks = [path for path in paths if path.startswith(root + "Frameworks/")
                             and len(path.removeprefix(root).split("/")) == 3
@@ -136,10 +154,10 @@ jobs:
           mkdir -p "$shots"
           xcrun simctl launch "$udid" app.igreenlight.turbo --ui-demo
           sleep 4
-          xcrun simctl io "$udid" screenshot "$shots/ORBIT-Play-Startseite.png"
+          xcrun simctl io "$udid" screenshot --display=1 "$shots/ORBIT-Play-Startseite.png"
           xcrun simctl launch --terminate-running-process "$udid" app.igreenlight.turbo --ui-demo --orbit-preview-providers
           sleep 4
-          xcrun simctl io "$udid" screenshot "$shots/ORBIT-Play-Anbieter.png"
+          xcrun simctl io "$udid" screenshot --display=1 "$shots/ORBIT-Play-Anbieter.png"
 
       - uses: actions/upload-artifact@v4
         with:
