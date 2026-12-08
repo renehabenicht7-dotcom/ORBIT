@@ -114,10 +114,8 @@ struct TurboFrameGovernor {
         case interpolate(FrameGeneration), passthrough(String)
     }
 
-    private var reduced = false
-    private var lastPressure = -Double.infinity
+    private var pauseUntil = -Double.infinity
     private var slowStreak = 0
-    private var goodStreak = 0
     private var nativeStreak = 0
     private var nonNativeStreak = 0
     private var native = false
@@ -147,35 +145,27 @@ struct TurboFrameGovernor {
     }
 
     mutating func route(at now: Double, pressure: Pressure) -> Route {
-        if pressure != .normal { lower(at: now) }
-        if pressure == .critical { return .passthrough("thermal protection") }
-        if native { return .passthrough("stream already near 60 fps") }
-        if reduced && pressure == .normal && now - lastPressure >= 30 && goodStreak >= 60 {
-            reduced = false
-            slowStreak = 0
-            goodStreak = 0
+        if pressure != .normal {
+            pause(at: now)
+            return .passthrough("thermal protection")
         }
-        return .interpolate(reduced ? .fastest : .fast)
+        if native { return .passthrough("stream already near 60 fps") }
+        if now < pauseUntil { return .passthrough("interpolation cooling down at fixed resolution") }
+        // Keep the 720p model for the session. Under pressure skip work instead of switching models.
+        return .interpolate(.fast)
     }
 
     mutating func record(milliseconds: Double, at now: Double) {
         guard milliseconds.isFinite, milliseconds >= 0 else { return }
-        if milliseconds > 12 {
-            slowStreak = min(4, slowStreak + 1)
-            goodStreak = 0
-            if slowStreak == 4 { lower(at: now) }
-        } else {
-            slowStreak = 0
-            goodStreak = milliseconds <= 8 ? min(60, goodStreak + 1) : 0
-        }
+        slowStreak = milliseconds > 12 ? slowStreak + 1 : 0
+        if slowStreak >= 4 { pause(at: now) }
     }
 
-    mutating func recordBacklog(at now: Double) { lower(at: now) }
+    mutating func recordBacklog(at now: Double) { pause(at: now) }
 
-    private mutating func lower(at now: Double) {
-        reduced = true
-        lastPressure = now
-        goodStreak = 0
+    private mutating func pause(at now: Double) {
+        pauseUntil = now + 5
+        slowStreak = 0
     }
 }
 // END TURBO POLICY

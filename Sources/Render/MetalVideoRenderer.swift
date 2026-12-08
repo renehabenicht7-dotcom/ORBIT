@@ -89,6 +89,8 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
         let at: CFTimeInterval
         /// Made by `FrameGenerator`, not sent by the console.
         var generated = false
+        var isRepeat: Bool?
+        var queuedAt: CFTimeInterval?
         /// When the display should show it, when `FrameGenerator` has given it a place in its rhythm.
         var presentAt: CFTimeInterval?
     }
@@ -111,7 +113,6 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
         var chromaUpsampling = true
         var drawOnArrival = true
         var scaleTestProfile: TurboScaleTestProfile = .automatic
-        var balancedScaleReduced = false
         var scaleTestEpoch: UInt64 = 0
         var effectiveUpscaler: Upscaler { upscaler.capped(by: maxUpscaler) }
     }
@@ -134,7 +135,6 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
     private var timedFrames = false
     private var requestedFrameGeneration: FrameGeneration = .off
     private var turboDisplayGuard = TurboDisplayGuard()
-    private var nearNativeScaleEligible = false
     private var paced = false
     private var pacer = FramePacer<Arrived>()
     /// When the display last showed a frame, and how long one of its refreshes is at its fastest.
@@ -254,7 +254,6 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
                 if turboDisplayGuard.protectsDisplay || pending?.generated == true { pending = nil }
                 requestedFrameGeneration = newValue
                 turboDisplayGuard = TurboDisplayGuard()
-                config.balancedScaleReduced = false
             }
             let effective: FrameGeneration = turboDisplayGuard.protectsDisplay ? .off : newValue
             lock.unlock()
@@ -273,12 +272,12 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
                 seconds: window.seconds, submitted: window.realSubmitted, dropped: window.realDropped,
                 shownIntervals: window.shown.count, shownMeanMs: window.shown.mean,
                 unconfirmedIntervals: window.shownFromDrawTime,
-                canTrimScale: nearNativeScaleEligible && config.scaleTestProfile == .automatic, at: now
+                canTrimScale: false, at: now
               ) else { lock.unlock(); return }
-        config.balancedScaleReduced = turboDisplayGuard.trimsScale
         switch transition {
         case .useOriginals, .retryTurbo:
-            if pending?.generated == true || pending?.presentAt != nil { pending = nil }
+            if pending?.generated == true { pending = nil }
+            else { pending?.presentAt = nil }
             let protection = turboDisplayGuard.protectsDisplay
             lock.unlock()
             frameGenerator.mode = protection ? .off : .turbo
@@ -288,9 +287,7 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
                 : "Display stable: one retry of frame generation")
         case .reduceNearNativeScale, .restoreScale:
             lock.unlock()
-            log("Turbo", transition == .reduceNearNativeScale
-                ? "Balanced preset: reduce near-native scaling"
-                : "Balanced preset: restore standard scaling")
+            // This session does not allow automatic scaler changes.
         }
         #endif
     }
@@ -452,7 +449,7 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
             // one, one too many for the other). Asked to show each at its time, it keeps them as far apart
             // as they were passed on.
             let lead = min(0.012, max(0.003, (self.timing.p95Total ?? 6.5) / 1000 + 0.0015))
-            self.submit(Arrived(frame: out.frame, rtp: out.rtp, at: out.arrivedAt, generated: out.generated, presentAt: out.presentAt.map { $0 + lead }), at: CACurrentMediaTime())
+            self.submit(Arrived(frame: out.frame, rtp: out.rtp, at: out.arrivedAt, generated: out.generated, isRepeat: out.isRepeat, presentAt: out.presentAt.map { $0 + lead }), at: CACurrentMediaTime())
         }
         #if os(iOS)
         NotificationCenter.default.addObserver(self, selector: #selector(appDidEnterBackground), name: UIApplication.didEnterBackgroundNotification, object: nil)
@@ -486,11 +483,11 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
     func renderFrame(_ frame: RTCVideoFrame?) {
         guard let frame else { return }
         if !loggedFirstFrame { loggedFirstFrame = true; log("Render", "first frame from WebRTC: \(frame.width)x\(frame.height) \(type(of: frame.buffer))") }
-        DiagnosticsRecorder.current?.recordFrame(frame)
         let now = CACurrentMediaTime(), rtp = UInt32(bitPattern: frame.timeStamp)
+        DiagnosticsRecorder.current?.recordFrame(frame)
         lock.lock()
         lastArrival = now
-        let classifyForTurbo = wantsTurboDiagnostics
+        let classifyForTurbo = wantsTurboDiagnostics || requestedFrameGeneration == .turbo
         lock.unlock()
         // Every pixel of the frame against the one before, once, for whoever asks whether it is a new picture.
         let generating = frameGenerator.mode != .off
@@ -505,7 +502,7 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
         // With frame generation on, the generator hands the frames to `submit`: the same ones, later some of
         // them, and its own in between.
         if !generating || !frameGenerator.push(frame, rtp: rtp, at: now, change: change) {
-            submit(Arrived(frame: frame, rtp: rtp, at: now), at: now)
+            submit(Arrived(frame: frame, rtp: rtp, at: now, isRepeat: change?.isRepeat), at: now)
         }
     }
 
@@ -513,6 +510,8 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
     private func submit(_ frame: Arrived, at now: CFTimeInterval) {
         var item = frame
         let rtp = item.rtp
+        item.queuedAt = now
+        var displaced: Arrived?
         lock.lock()
         if turboDisplayGuard.protectsDisplay {
             // A callback already in flight must not reintroduce a held synthetic frame.
@@ -525,22 +524,26 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
         } else {
             let priority = TurboPendingFramePriority.offer(
                 pendingIsGenerated: pending?.generated, incomingIsGenerated: item.generated,
-                protectsOriginals: requestedFrameGeneration == .turbo
+                protectsOriginals: requestedFrameGeneration == .turbo,
+                pendingRepeat: pending?.isRepeat, incomingRepeat: item.isRepeat
             )
             if priority == .keepOriginal {
-                overwritten = 1 // Only the incoming synthetic frame is intentionally discarded.
+                overwritten = 1 // Drop optional work or a known repeat, not a queued original.
+                displaced = item
             } else {
                 if let pending {
                     overwritten = 1
-                    if !pending.generated { realOverwritten = 1 }
+                    displaced = pending
+                    if !pending.generated && pending.isRepeat != true { realOverwritten = 1 }
                 }
                 pending = item
             }
             wake = scheduleRenderLocked()
         }
         lock.unlock()
+        if let displaced, !displaced.generated { turboDiagnostics.queueDrop(at: now, repeated: displaced.isRepeat) }
         pacing.arrived(at: now, rtp: rtp, dropped: overwritten,
-                       generated: item.generated, realDropped: realOverwritten)
+                       generated: item.generated, repeated: item.isRepeat == true, realDropped: realOverwritten)
         if wake { renderQueue.async { [weak self] in self?.drawArrivals() } }
     }
 
@@ -585,10 +588,12 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
         // drawn is the newest frame there is by the time one comes back, not the one that started the wait.
         // Nil when the layer has no size yet or the wait timed out: the frame stays where it is and the next
         // arrival, or the next tick, tries again.
+        let drawableStart = CACurrentMediaTime()
         guard let drawable = layer.nextDrawable() else {
             lock.lock(); renderScheduled = false; lock.unlock()
             return false
         }
+        let drawableWait = CACurrentMediaTime() - drawableStart
         lock.lock()
         guard drawsOnArrivalLocked else {   // switched to the tick meanwhile: the frame is the tick's to draw
             renderScheduled = false
@@ -609,7 +614,7 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
         // the layer's format a tick after the setting changes.
         let shown = render(item, width: drawable.texture.width, height: drawable.texture.height, edrDrawable: drawable.texture.pixelFormat == .rgba16Float,
                            config: config, headroom: headroom, at: CACurrentMediaTime(), force: true,
-                           presentedHook: { [weak self] in self?.presentDone() }) { drawable }
+                           drawableWait: drawableWait, presentedHook: { [weak self] in self?.presentDone() }) { drawable }
         renderLock.unlock()
         lock.lock()
         if !shown { presentsInFlight = max(0, presentsInFlight - 1) }   // nothing was presented, so nothing will report back
@@ -673,6 +678,7 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
         self.headroom = headroom
         refreshPeriod = fastest > 0 ? 1 / Double(fastest) : 0
         let isPaced = paced, onArrival = drawsOnArrivalLocked
+        let traceTurbo = requestedFrameGeneration == .turbo || wantsTurboDiagnostics
         var item: Arrived?, newFrame = false, wake = false
         if onArrival {
             newFrame = drawnSinceTick
@@ -696,7 +702,8 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
         defer { if let report { protectTurboPresentation(report, at: tickTime) } }
         if let w = report {
             // Close the telemetry window even when neither overlay nor export is looking at it.
-            _ = turboDiagnostics.summary(at: tickTime)
+            let summary = turboDiagnostics.summary(at: tickTime)
+            if traceTurbo { log("FrameTrace", summary) }
             log("Pacing", "\(w.summary); stream step \(String(format: "%.2f ±%.2f ms", w.stream.mean, w.stream.sd))"
                 + (w.shownFromDrawTime > 0 ? "; \(w.shownFromDrawTime) intervals from draw times" : "")
                 + (onArrival ? "; drawn on arrival" : "")
@@ -727,8 +734,9 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
     /// draws when the layout changed, or always with `force`. True when a drawable was presented.
     @discardableResult
     private func render(_ item: Arrived?, width: Int, height: Int, edrDrawable: Bool, config: Config, headroom: Float,
-                        at tickTime: CFTimeInterval, force: Bool, presentedHook: (() -> Void)? = nil,
+                        at tickTime: CFTimeInterval, force: Bool, drawableWait: CFTimeInterval? = nil, presentedHook: (() -> Void)? = nil,
                         nextDrawable: () -> CAMetalDrawable?) -> Bool {
+        let renderStarted = CACurrentMediaTime()
         let frame = item?.frame
         let layoutKey = LayoutKey(config: config, width: width, height: height, edrDrawable: edrDrawable)
         if frame == nil && (rgbTexture == nil || (!force && layoutKey == lastLayoutKey)) { return false }
@@ -826,7 +834,17 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
                 generatedBars.encode(rgb, cmd, layout: generated, hud: mask, resolution: generatedResolution)
             }
         }
-        guard let rgb = rgbTexture, let drawable = nextDrawable() else {
+        guard let rgb = rgbTexture else {
+            if frame != nil { cmd.commit() }
+            return false
+        }
+        let drawableStart = CACurrentMediaTime()
+        let outputDrawable = nextDrawable()
+        let waitForDrawable = drawableWait ?? (CACurrentMediaTime() - drawableStart)
+        guard let drawable = outputDrawable else {
+            if item?.isRepeat == false, item?.generated == false {
+                turboDiagnostics.missedDrawable(at: CACurrentMediaTime())
+            }
             // No drawable to show it on, but the picture is converted: keep it, a redraw may want it.
             if frame != nil { cmd.commit() }
             return false
@@ -841,11 +859,7 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
         let ambientSource = wantAmbient && ambientPrimed ? ambientTexture : nil
 
         var source: MTLTexture = rgb
-        let eligibleForBalancedTrim = upscaler == .metalFX && TurboDisplayGuard.nearNativeScale(
-            sourceW: rgb.width, sourceH: rgb.height, targetW: outW, targetH: outH
-        )
-        let automaticTrim = config.scaleTestProfile == .automatic && config.balancedScaleReduced && eligibleForBalancedTrim
-        let skipMetalFX = automaticTrim || config.scaleTestProfile.skipsMetalFX(sourceW: rgb.width, sourceH: rgb.height,
+        let skipMetalFX = config.scaleTestProfile.skipsMetalFX(sourceW: rgb.width, sourceH: rgb.height,
                                                                                  targetW: outW, targetH: outH)
         if !skipMetalFX, upscaler != .off, outW >= rgb.width, outH >= rgb.height, outW * outH > rgb.width * rgb.height, outW <= 16384, outH <= 16384 {
             if let up = upscale(rgb, to: outW, outH, cmd) { source = up; metalFXActive = true } else { metalFXActive = false }
@@ -857,7 +871,6 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
             // What ran for this frame, not what was asked for: the ceiling and the fallbacks are already in.
             var parts: [String] = []
             if config.scaleTestEpoch > 0 { parts.append("test=\(config.scaleTestProfile.rawValue)") }
-            if automaticTrim { parts.append("balanced near-native bypass") }
             if upscaler == .videoToolbox { parts.append(vtActive ? "VT ML \(vtStatus)" : "VT ML: \(vtStatus)") }
             parts.append(metalFXActive ? "MetalFX \(rgb.width)x\(rgb.height)→\(outW)x\(outH)" : "bilinear \(rgb.width)x\(rgb.height)→\(outW)x\(outH)")
             if upscaler != config.upscaler { parts.append("capped at \(upscaler.rawValue)") }
@@ -908,31 +921,10 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
         enc.setFragmentBytes(&params, length: MemoryLayout<PresentParams>.stride, index: 0)
         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         enc.endEncoding()
-        let submittedAt = CACurrentMediaTime()
-        if let item {
-            // When this frame really reaches the glass, for the pacing numbers and whoever else wants to know
-            // (who is told of the console's frames only, not of generated ones).
-            let presented = item.generated ? nil : onFramePresented, rtp = item.rtp, arrivedAt = item.at
-            let isGenerated = item.generated
-            Self.whenPresented(drawable, cmd) { [pacing, frameCounter, turboDiagnostics, scaleComparison, weak self] time in
-                pacing.presented(at: time, drawn: tickTime)
-                turboDiagnostics.presented(at: time, arrived: arrivedAt, generated: isGenerated)
-                if !isGenerated, config.scaleTestEpoch > 0, time >= submittedAt {
-                    scaleComparison.presented(milliseconds: (time - submittedAt) * 1000, epoch: config.scaleTestEpoch)
-                }
-                if time > 0, let self { self.lock.lock(); self.lastShownAt = time; self.lock.unlock() }
-                // Counted only when the display gives the time it showed the frame: none means it never did.
-                #if targetEnvironment(simulator)
-                frameCounter.shown(rtp: rtp, generated: isGenerated, at: CACurrentMediaTime())
-                #else
-                if time > 0 { frameCounter.shown(rtp: rtp, generated: isGenerated, at: time) }
-                #endif
-                presented?(rtp, arrivedAt, time > 0 ? time : tickTime)
-            }
-        }
         if let presentedHook { Self.whenPresented(drawable, cmd) { _ in presentedHook() } }
         // A frame with a time of its own is shown at the first refresh from then on: on a 120 Hz display that
         // keeps frames meant to be 16.7 ms apart exactly two refreshes apart, whenever each was done drawing.
+        var displayTarget: CFTimeInterval?
         if var at = item?.presentAt, at > CACurrentMediaTime(), at < CACurrentMediaTime() + 0.05 {
             // Moved to a third of the way into a refresh of the display, as its last one says they fall: a
             // time close to a refresh would make it by a hair for one frame and miss it for the next, and
@@ -947,22 +939,53 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
                 lock.lock(); snapOffset = snapped - at; lock.unlock()
                 if snapped > CACurrentMediaTime() { at = snapped }
             }
-            cmd.present(drawable, atTime: at)
-        } else {
-            cmd.present(drawable)
+            displayTarget = at
         }
+        let submittedAt = CACurrentMediaTime()
+        if let item {
+            // When this frame really reaches the glass, for the pacing numbers and whoever else wants to know
+            // (who is told of the console's frames only, not of generated ones).
+            let presented = item.generated ? nil : onFramePresented, rtp = item.rtp, arrivedAt = item.at
+            let isGenerated = item.generated
+            let repeated = item.isRepeat, targetTime = displayTarget
+            Self.whenPresented(drawable, cmd) { [pacing, frameCounter, turboDiagnostics, scaleComparison, weak self] time in
+                pacing.presented(at: time, drawn: tickTime)
+                turboDiagnostics.presented(at: time, arrived: arrivedAt, generated: isGenerated, repeated: repeated, submitted: submittedAt, target: targetTime)
+                if !isGenerated, config.scaleTestEpoch > 0, time >= submittedAt {
+                    scaleComparison.presented(milliseconds: (time - submittedAt) * 1000, epoch: config.scaleTestEpoch)
+                }
+                if time > 0, let self { self.lock.lock(); self.lastShownAt = time; self.lock.unlock() }
+                // Counted only when the display gives the time it showed the frame: none means it never did.
+                #if targetEnvironment(simulator)
+                frameCounter.shown(rtp: rtp, generated: isGenerated, at: CACurrentMediaTime())
+                #else
+                if time > 0 { frameCounter.shown(rtp: rtp, generated: isGenerated, at: time) }
+                #endif
+                presented?(rtp, arrivedAt, time > 0 ? time : tickTime)
+            }
+        }
+        if let displayTarget { cmd.present(drawable, atTime: displayTarget) }
+        else { cmd.present(drawable) }
         if frame != nil {
             let measuresOriginal = item?.generated == false && config.scaleTestEpoch > 0
-            cmd.addCompletedHandler { [timing, scaleComparison] cb in
+            let uniqueOriginal = item?.isRepeat == false && item?.generated == false
+            if uniqueOriginal, let item, let queuedAt = item.queuedAt {
+                turboDiagnostics.staged(at: submittedAt, arrived: item.at, queued: queuedAt,
+                                        started: renderStarted, drawableWait: waitForDrawable)
+            }
+            cmd.addCompletedHandler { [timing, scaleComparison, turboDiagnostics] cb in
                 let gpu = (cb.gpuEndTime - cb.gpuStartTime) * 1000
                 timing.add(gpu: gpu, total: (CACurrentMediaTime() - encodeStart) * 1000, label: label)
                 if measuresOriginal { scaleComparison.gpu(milliseconds: gpu, epoch: config.scaleTestEpoch) }
+                if uniqueOriginal, cb.status == .completed {
+                    turboDiagnostics.completedGPU(submitted: submittedAt, start: cb.gpuStartTime, end: cb.gpuEndTime)
+                }
             }
         }
         cmd.commit()
         if frame != nil {
             frameCount += 1
-            lock.lock(); status = label; rendered = frameCount; nearNativeScaleEligible = eligibleForBalancedTrim; lock.unlock()
+            lock.lock(); status = label; rendered = frameCount; lock.unlock()
         }
         return true
     }
@@ -1633,8 +1656,11 @@ struct PacingWindow {
 enum TurboPendingFramePriority: Equatable {
     case replace, keepOriginal
 
-    static func offer(pendingIsGenerated: Bool?, incomingIsGenerated: Bool, protectsOriginals: Bool) -> Self {
-        protectsOriginals && pendingIsGenerated == false && incomingIsGenerated ? .keepOriginal : .replace
+    static func offer(pendingIsGenerated: Bool?, incomingIsGenerated: Bool, protectsOriginals: Bool,
+                      pendingRepeat: Bool? = nil, incomingRepeat: Bool? = nil) -> Self {
+        guard protectsOriginals, pendingIsGenerated == false else { return .replace }
+        if incomingIsGenerated || (incomingRepeat == true && pendingRepeat == false) { return .keepOriginal }
+        return .replace
     }
 }
 
@@ -1713,12 +1739,12 @@ final class PacingMeter: @unchecked Sendable {
     var current: String { lock.lock(); defer { lock.unlock() }; return summary }
 
     /// A decoded frame arrived; `dropped` frames were given up to make room for it.
-    func arrived(at now: Double, rtp: UInt32, dropped: Int, generated: Bool = false, realDropped: Int = 0) {
+    func arrived(at now: Double, rtp: UInt32, dropped: Int, generated: Bool = false, repeated: Bool = false, realDropped: Int = 0) {
         lock.lock(); defer { lock.unlock() }
         if windowStart == nil { windowStart = now }
         window.received += 1
         window.dropped += dropped
-        if !generated { window.realSubmitted += 1 }
+        if !generated && !repeated { window.realSubmitted += 1 }
         window.realDropped += realDropped
         if let last = lastArrival { arrivals.append((now - last) * 1000) }
         if let last = lastRTP { streamSteps.append(Double(Int32(truncatingIfNeeded: rtp &- last)) / 90) }
@@ -1768,6 +1794,9 @@ final class TurboDiagnosticsMeter: @unchecked Sendable {
         var decoded = 0, repeated = 0, unique = 0
         var shownReal = 0, shownGenerated = 0
         var presentationTimes: [Double] = [], realDelays: [Double] = []
+        var shownUnique = 0, queueUniqueDrop = 0, queueRepeatDrop = 0, queueUnknownDrop = 0, noDrawable = 0
+        var feeder: [Double] = [], pending: [Double] = [], encode: [Double] = [], drawable: [Double] = []
+        var gpuWait: [Double] = [], gpuWork: [Double] = [], submitPresent: [Double] = [], targetLate: [Double] = []
     }
 
     private static let seconds = 5.0
@@ -1787,7 +1816,44 @@ final class TurboDiagnosticsMeter: @unchecked Sendable {
         else if repeated == false { window.unique += 1 }
     }
 
-    func presented(at time: Double, arrived: Double, generated: Bool) {
+    func queueDrop(at time: Double, repeated: Bool?) {
+        lock.lock(); defer { lock.unlock() }
+        guard let start, time >= start else { return }
+        switch repeated {
+        case true?: window.queueRepeatDrop += 1
+        case false?: window.queueUniqueDrop += 1
+        case nil: window.queueUnknownDrop += 1
+        }
+    }
+
+    func missedDrawable(at time: Double) {
+        lock.lock(); defer { lock.unlock() }
+        if let start, time >= start { window.noDrawable += 1 }
+    }
+
+    func staged(at submit: Double, arrived: Double, queued: Double, started: Double, drawableWait: Double) {
+        lock.lock(); defer { lock.unlock() }
+        guard let start, submit >= start else { return }
+        Self.sample(queued - arrived, into: &window.feeder)
+        Self.sample(started - queued, into: &window.pending)
+        Self.sample(submit - started, into: &window.encode)
+        Self.sample(drawableWait, into: &window.drawable)
+    }
+
+    func completedGPU(submitted: Double, start gpuStart: Double, end: Double) {
+        lock.lock(); defer { lock.unlock() }
+        guard let start, submitted >= start, gpuStart > 0 else { return }
+        Self.sample(gpuStart - submitted, into: &window.gpuWait)
+        Self.sample(end - gpuStart, into: &window.gpuWork)
+    }
+
+    private static func sample(_ seconds: Double, into values: inout [Double]) {
+        guard seconds.isFinite, seconds >= 0, values.count < sampleLimit else { return }
+        values.append(seconds * 1000)
+    }
+
+    func presented(at time: Double, arrived: Double, generated: Bool,
+                   repeated: Bool? = nil, submitted: Double? = nil, target: Double? = nil) {
         // Simulator and an unconfirmed drawable report zero. They are never presented samples.
         guard time.isFinite, time > 0 else { return }
         lock.lock(); defer { lock.unlock() }
@@ -1797,6 +1863,11 @@ final class TurboDiagnosticsMeter: @unchecked Sendable {
             window.shownGenerated += 1
         } else {
             window.shownReal += 1
+            if repeated == false {
+                window.shownUnique += 1
+                if let submitted { Self.sample(time - submitted, into: &window.submitPresent) }
+                if let target { Self.sample(max(0, time - target), into: &window.targetLate) }
+            }
             let delay = (time - arrived) * 1000
             if arrived.isFinite, delay.isFinite, delay >= 0, window.realDelays.count < Self.sampleLimit {
                 window.realDelays.append(delay)
@@ -1825,8 +1896,11 @@ final class TurboDiagnosticsMeter: @unchecked Sendable {
         let uniqueRate = w.decoded == unknown ? "n/a" : Self.rate(w.unique, seconds)
         let visibleRate = visible == 0 ? "n/a" : Self.rate(visible, seconds)
         let summary = "Decoded \(Self.rate(w.decoded, seconds)) fps | Unique est. \(uniqueRate) fps (\(w.repeated) repeats, \(unknown) unclassified) | Presented \(visibleRate) fps (\(w.shownReal) real / \(w.shownGenerated) generated) | Cadence p95 \(Self.percentile(intervals)) | App pipeline delay p95 \(Self.percentile(w.realDelays))"
-        previousSummary = summary
-        return summary
+        let stages = "Known new shown: \(w.shownUnique); Pending drops (new/repeat/unknown): \(w.queueUniqueDrop)/\(w.queueRepeatDrop)/\(w.queueUnknownDrop); Missing drawable after dequeue: \(w.noDrawable)"
+        let timeline = "New originals p95: decoded→queued \(Self.percentile(w.feeder)), queued→render \(Self.percentile(w.pending)), render→submit \(Self.percentile(w.encode)), drawable wait \(Self.percentile(w.drawable)), submit→GPU \(Self.percentile(w.gpuWait)), GPU work \(Self.percentile(w.gpuWork)), submit→shown \(Self.percentile(w.submitPresent)), requested target→shown \(Self.percentile(w.targetLate))"
+        let report = summary + "\n" + stages + "\n" + timeline
+        previousSummary = report
+        return report
     }
 
     private static func rate(_ count: Int, _ seconds: Double) -> String {

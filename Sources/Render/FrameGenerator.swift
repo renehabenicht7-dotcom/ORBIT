@@ -99,6 +99,7 @@ final class FrameGenerator: @unchecked Sendable {
         /// When the decoder delivered the frame this one is (or was made for).
         let arrivedAt: CFTimeInterval
         let generated: Bool
+        var isRepeat: Bool?
         /// When it is passed on (host time), for a frame that has a place in the rhythm; nil for one that is
         /// simply passed on. The renderer shows it a fixed time after this, see `MetalVideoRenderer.submit`.
         var presentAt: CFTimeInterval?
@@ -403,7 +404,7 @@ final class FrameGenerator: @unchecked Sendable {
         lock.unlock()
         // Switched off while this frame waited: the renderer has taken newer ones itself by now.
         guard selectedMode != .off else { return }
-        let real = Output(frame: frame, rtp: rtp, arrivedAt: time, generated: false)
+        let real = Output(frame: frame, rtp: rtp, arrivedAt: time, generated: false, isRepeat: change?.isRepeat)
         guard !background else {
             previous = nil
             pass(real, epoch: epoch)
@@ -431,7 +432,7 @@ final class FrameGenerator: @unchecked Sendable {
             }
             if turboEffectiveMode != mode {
                 turboEffectiveMode = mode
-                // Keep one upstream model resident. Switch only after sustained pressure or recovery.
+                // Turbo resumes with the same model after a pause.
                 recentMs = []; budget = 0; averageMs = 0; averageDelay = 0; generatedCount = 0
                 generating = false
             }
