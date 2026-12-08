@@ -400,6 +400,8 @@ struct StreamView: View {
         Controller: \(passive ? "an Xbox" : "über App")
         Thermik: \(session.gtaThermalLabel), \(session.gtaThermalTransitionCount) beobachtete Wechsel
         Interpolation: \(session.renderer?.frameGenerationStatus ?? "unbekannt")
+        Skalierungstest: \(session.renderer?.scaleTestProfile.label ?? "unbekannt")
+        \(session.renderer?.scaleTestReport ?? "Noch keine Messdaten")
         \(render)
         App Pipeline Delay beginnt nach dem Decoding, keine Input-to-Photon-Messung.
         """
@@ -633,6 +635,7 @@ struct StreamMenu: View {
     let gtaReport: String
     let openConnectionHelp: () -> Void
     @State private var gtaDiagnosticsOpen = false
+    @State private var scaleTestProfile: TurboScaleTestProfile = .reference
     #if os(iOS)
     @State private var advancedControls = false
     @Binding var touchControls: Bool
@@ -755,6 +758,22 @@ struct StreamMenu: View {
                                 Image(systemName: "waveform.path").foregroundStyle(Xbox.secondaryText)
                             }
                             if gtaDiagnosticsOpen {
+                                if let renderer = session.renderer {
+                                    XboxChoiceRow(id: "gta-scale-test", title: "Skalierungstest",
+                                                  options: TurboScaleTestProfile.allCases, label: \.label,
+                                                  selection: Binding(get: { scaleTestProfile }, set: {
+                                                      scaleTestProfile = $0
+                                                      renderer.selectScaleTestProfile($0)
+                                                  }))
+                                    Text("Nur die Bildskalierung ändert sich. Der Stream bleibt verbunden; die Auswahl gilt bis zum Ende der Sitzung.")
+                                        .font(.caption)
+                                        .foregroundStyle(Xbox.secondaryText)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .onAppear {
+                                            scaleTestProfile = renderer.scaleTestProfile
+                                            renderer.selectScaleTestProfile(scaleTestProfile)
+                                        }
+                                }
                                 Text(gtaReport)
                                     .font(.caption.monospaced())
                                     .foregroundStyle(Xbox.secondaryText)
