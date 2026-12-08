@@ -14,6 +14,7 @@ source=Sources/Render/FrameGeneration.swift
   sed -n '/^\/\/ BEGIN TURBO POLICY/,/^\/\/ END TURBO POLICY/p' "$source"
   sed -n '/^\/\/ BEGIN TURBO DISPLAY GUARD/,/^\/\/ END TURBO DISPLAY GUARD/p' Sources/Render/MetalVideoRenderer.swift
   sed -n '/^\/\/ BEGIN FRAME MODEL WARMUP/,/^\/\/ END FRAME MODEL WARMUP/p' Sources/Render/FrameGenerator.swift
+  sed -n '/^\/\/ BEGIN TURBO INTERPOLATION DEADLINE/,/^\/\/ END TURBO INTERPOLATION DEADLINE/p' Sources/Render/FrameGenerator.swift
   cat <<'SWIFT'
 func check(_ condition: @autoclosure () -> Bool, _ why: String) {
     guard condition() else { fatalError(why) }
@@ -51,6 +52,18 @@ check(report(&display, at: 25, dropped: 85, spacing: 27) == .useOriginals, "sust
 display = TurboDisplayGuard()
 check(report(&display, at: 5, submitted: 150, dropped: 74, spacing: 66.7, shown: 75) == .useOriginals, "detect a real 30-to-15 collapse")
 print("Turbo display guard: real-log window, cooldown, retry, confirmation and slow source: PASS")
+
+var deadline = TurboInterpolationDeadline()
+check(deadline.slots([2, 1], now: 0, originalDue: 0.04, spacing: 0.0167) == [2, 1], "startup can configure and measure the model")
+for (i, seconds) in [0.010, 0.011, 0.014].enumerated() { deadline.record(seconds: seconds, at: 1 + Double(i) * 0.01) }
+check(deadline.slots([2, 1], now: 1.05, originalDue: 1.084, spacing: 0.0167) == [1], "skip a late early slot but retain a usable later one")
+check(deadline.slots([1], now: 1.10, originalDue: 1.127, spacing: 0.0167).isEmpty, "skip the whole batch when it cannot make the deadline")
+check(deadline.slots([1], now: 3.10, originalDue: 3.127, spacing: 0.0167) == [1], "one bounded recovery probe")
+check(deadline.slots([1], now: 3.12, originalDue: 3.147, spacing: 0.0167).isEmpty, "do not retry on successive late frames")
+check(deadline.slots([1], now: 5.2, originalDue: 5.219, spacing: 0.0167).isEmpty, "never probe with a nearly exhausted real frame deadline")
+deadline.record(seconds: .nan, at: 5.3)
+check(deadline.slots([1], now: 5.4, originalDue: 5.435, spacing: 0.0167) == [1], "non-finite sample cannot poison normal scheduling")
+print("Turbo preflight: early skip, partial batch, recovery cap and initial model setup: PASS")
 
 var warmup = FrameModelWarmup()
 var warmupGovernor = TurboFrameGovernor()
