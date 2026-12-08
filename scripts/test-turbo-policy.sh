@@ -13,6 +13,7 @@ source=Sources/Render/FrameGeneration.swift
   sed -n '/^\/\/ BEGIN FRAME DELIVERY EPOCH/,/^\/\/ END FRAME DELIVERY EPOCH/p' "$source"
   sed -n '/^\/\/ BEGIN TURBO POLICY/,/^\/\/ END TURBO POLICY/p' "$source"
   sed -n '/^\/\/ BEGIN TURBO DISPLAY GUARD/,/^\/\/ END TURBO DISPLAY GUARD/p' Sources/Render/MetalVideoRenderer.swift
+  sed -n '/^\/\/ BEGIN FRAME MODEL WARMUP/,/^\/\/ END FRAME MODEL WARMUP/p' Sources/Render/FrameGenerator.swift
   cat <<'SWIFT'
 func check(_ condition: @autoclosure () -> Bool, _ why: String) {
     guard condition() else { fatalError(why) }
@@ -50,6 +51,20 @@ check(report(&display, at: 25, dropped: 85, spacing: 27) == .useOriginals, "sust
 display = TurboDisplayGuard()
 check(report(&display, at: 5, submitted: 150, dropped: 74, spacing: 66.7, shown: 75) == .useOriginals, "detect a real 30-to-15 collapse")
 print("Turbo display guard: real-log window, cooldown, retry, confirmation and slow source: PASS")
+
+var warmup = FrameModelWarmup()
+var warmupGovernor = TurboFrameGovernor()
+check(warmup.recordSuccessfulBatch(), "the first real-picture batch is warm-up")
+for i in 1...3 {
+    if !warmup.recordSuccessfulBatch() { warmupGovernor.record(milliseconds: 14, at: Double(i)) }
+}
+check(warmupGovernor.route(at: 3, pressure: .normal) == .interpolate(.fast), "warm-up cannot count as a fourth slow sample")
+if !warmup.recordSuccessfulBatch() { warmupGovernor.record(milliseconds: 14, at: 4) }
+check(warmupGovernor.route(at: 4, pressure: .normal) == .interpolate(.fastest), "sustained slow batches still reduce the load")
+var replacement = FrameModelWarmup()
+check(replacement.recordSuccessfulBatch() && !replacement.recordSuccessfulBatch(), "a replacement model gets exactly one warm-up sample")
+check(warmupGovernor.route(at: 4, pressure: .critical) == .passthrough("thermal protection"), "heat protection unchanged")
+print("Turbo warm-up: first model sample filtered; real performance and heat protection preserved: PASS")
 
 var governor = TurboFrameGovernor()
 check(governor.route(at: 0, pressure: .normal) == .interpolate(.fast), "default profile")
