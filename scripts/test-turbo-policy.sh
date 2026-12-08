@@ -12,10 +12,38 @@ source=Sources/Render/FrameGeneration.swift
   sed -n '/^\/\/ BEGIN FRAME WORK WATCHDOG/,/^\/\/ END FRAME WORK WATCHDOG/p' "$source"
   sed -n '/^\/\/ BEGIN FRAME DELIVERY EPOCH/,/^\/\/ END FRAME DELIVERY EPOCH/p' "$source"
   sed -n '/^\/\/ BEGIN TURBO POLICY/,/^\/\/ END TURBO POLICY/p' "$source"
+  sed -n '/^\/\/ BEGIN TURBO DISPLAY GUARD/,/^\/\/ END TURBO DISPLAY GUARD/p' Sources/Render/MetalVideoRenderer.swift
   cat <<'SWIFT'
 func check(_ condition: @autoclosure () -> Bool, _ why: String) {
     guard condition() else { fatalError(why) }
 }
+func report(_ guardState: inout TurboDisplayGuard, at time: Double,
+            submitted: Int = 301, dropped: Int, spacing: Double, shown: Int = 150,
+            unconfirmed: Int = 0, seconds: Double = 5) -> TurboDisplayGuard.Transition? {
+    guardState.observe(seconds: seconds, submitted: submitted,
+                       dropped: dropped, shownIntervals: shown, shownMeanMs: spacing,
+                       unconfirmedIntervals: unconfirmed, at: time)
+}
+var display = TurboDisplayGuard()
+// Measured 05:01:09 window: this exact near-60-in / near-30-out pattern must trip immediately.
+check(report(&display, at: 5, dropped: 152, spacing: 33.8) == .useOriginals, "live severe overwrite pattern")
+check(display.protectsDisplay, "automatic display-tick route latches")
+for i in [10.0, 15, 20] {
+    check(report(&display, at: i, dropped: 12, spacing: 17.4, shown: 287) == nil, "minimum cooldown")
+}
+check(report(&display, at: 25, dropped: 12, spacing: 17.4, shown: 287) == .retryTurbo, "one retry after sustained recovery")
+check(report(&display, at: 30, dropped: 147, spacing: 33.3) == .useOriginals, "same failure returns to originals")
+for i in [35.0, 40, 45, 50, 55] {
+    check(report(&display, at: i, dropped: 12, spacing: 17.4, shown: 287) == nil, "no bouncing after second failure")
+}
+display = TurboDisplayGuard()
+check(report(&display, at: 5, submitted: 150, dropped: 100, spacing: 33) == nil, "do not respond to low stream FPS")
+check(report(&display, at: 10, dropped: 152, spacing: 33.8, unconfirmed: 150) == nil, "do not trust unconfirmed output")
+check(report(&display, at: 15, dropped: 152, spacing: 33.8, seconds: 13) == nil, "ignore background gaps")
+check(report(&display, at: 20, dropped: 80, spacing: 28) == nil, "moderate incident needs confirmation")
+check(report(&display, at: 25, dropped: 85, spacing: 27) == .useOriginals, "sustained moderate incident")
+print("Turbo display guard: real-log window, cooldown, retry, confirmation and slow source: PASS")
+
 var governor = TurboFrameGovernor()
 check(governor.route(at: 0, pressure: .normal) == .interpolate(.fast), "default profile")
 for i in 1...4 { governor.record(milliseconds: 14, at: Double(i)) }
