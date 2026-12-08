@@ -26,10 +26,10 @@ check(TurboPendingFramePriority.offer(pendingIsGenerated: false, incomingIsGener
 check(TurboPendingFramePriority.offer(pendingIsGenerated: false, incomingIsGenerated: true, protectsOriginals: false) == .replace, "other modes retain their prior behavior")
 func report(_ guardState: inout TurboDisplayGuard, at time: Double,
             submitted: Int = 301, dropped: Int, spacing: Double, shown: Int = 150,
-            unconfirmed: Int = 0, seconds: Double = 5) -> TurboDisplayGuard.Transition? {
+            unconfirmed: Int = 0, seconds: Double = 5, canTrim: Bool = false) -> TurboDisplayGuard.Transition? {
     guardState.observe(seconds: seconds, submitted: submitted,
                        dropped: dropped, shownIntervals: shown, shownMeanMs: spacing,
-                       unconfirmedIntervals: unconfirmed, at: time)
+                       unconfirmedIntervals: unconfirmed, canTrimScale: canTrim, at: time)
 }
 var display = TurboDisplayGuard()
 // Measured 05:01:09 window: this exact near-60-in / near-30-out pattern must trip immediately.
@@ -51,6 +51,33 @@ check(report(&display, at: 20, dropped: 80, spacing: 28) == nil, "moderate incid
 check(report(&display, at: 25, dropped: 85, spacing: 27) == .useOriginals, "sustained moderate incident")
 display = TurboDisplayGuard()
 check(report(&display, at: 5, submitted: 150, dropped: 74, spacing: 66.7, shown: 75) == .useOriginals, "detect a real 30-to-15 collapse")
+var balanced = TurboDisplayGuard()
+check(TurboDisplayGuard.nearNativeScale(sourceW: 1920, sourceH: 1080, targetW: 2096, targetH: 1179),
+      "the small 1080p upscale from the reported run qualifies")
+check(!TurboDisplayGuard.nearNativeScale(sourceW: 1280, sourceH: 720, targetW: 1920, targetH: 1080),
+      "do not replace effective 1.5x upscaling")
+check(!TurboDisplayGuard.nearNativeScale(sourceW: 1920, sourceH: 1080, targetW: 1920, targetH: 1080),
+      "native size cannot gain anything from bypassing")
+check(report(&balanced, at: 5, dropped: 152, spacing: 33.8, canTrim: true) == .useOriginals && !balanced.trimsScale,
+      "drop interpolation first without touching scaling")
+check(report(&balanced, at: 10, dropped: 151, spacing: 33.4, canTrim: true) == nil,
+      "one window cannot lower scale quality")
+check(report(&balanced, at: 15, dropped: 151, spacing: 33.5, canTrim: true) == .reduceNearNativeScale,
+      "two bad windows with originals allow the small compromise")
+for i in [20.0, 25, 30] {
+    check(report(&balanced, at: i, dropped: 12, spacing: 17.4, shown: 287, canTrim: true) == nil,
+          "keep the reduced workload for the cooldown")
+}
+check(report(&balanced, at: 35, dropped: 12, spacing: 17.4, shown: 287, canTrim: true) == .restoreScale &&
+      !balanced.trimsScale && balanced.protectsDisplay, "restore scaling before frame generation")
+for i in [40.0, 45, 50] {
+    check(report(&balanced, at: i, dropped: 12, spacing: 17.4, shown: 287, canTrim: true) == nil,
+          "test restored scaler before adding the second load")
+}
+check(report(&balanced, at: 55, dropped: 12, spacing: 17.4, shown: 287, canTrim: true) == .retryTurbo,
+      "only one generation retry after both stages recovered")
+print("Balanced preset: staged intervention, near-native limit and staged recovery: PASS")
+
 print("Turbo display guard: real-log window, cooldown, retry, confirmation and slow source: PASS")
 
 var deadline = TurboInterpolationDeadline()
