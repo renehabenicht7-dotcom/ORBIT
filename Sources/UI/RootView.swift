@@ -1,16 +1,9 @@
 import SwiftUI
-#if os(iOS)
-import Network
-#endif
 import Metal
 #if os(iOS)
+import Network
 import CoreML
 import CoreVideo
-import os
-import Darwin
-import UIKit
-import ImageIO
-import UniformTypeIdentifiers
 import UIKit
 #endif
 
@@ -143,7 +136,7 @@ struct RootView: View {
 @MainActor
 private struct OrbitDashboard: View {
     private enum Page: String {
-        case home, providers, cloud, console, settings, hardware, advanced
+        case home, providers, cloud, console, settings, licenses
         var title: String {
             switch self {
             case .home: "Start"
@@ -151,8 +144,7 @@ private struct OrbitDashboard: View {
             case .cloud: "Xbox Cloud Gaming"
             case .console: "Meine Xbox"
             case .settings: "Einstellungen"
-            case .hardware: "Hardware-Labor"
-            case .advanced: "Erweiterte Einstellungen"
+            case .licenses: "Lizenzen"
             }
         }
     }
@@ -162,10 +154,7 @@ private struct OrbitDashboard: View {
     @ObservedObject private var nav = PadNavigator.shared
     @AppStorage(OrbitRecent.key) private var recentData = Data()
     @AppStorage("turbo.videoOutput") private var videoOutput: StreamVideoOutput = .automatic
-    @AppStorage(OrbitLinkProfile.key) private var orbitLinkProfile: OrbitLinkProfile = .standard
     @AppStorage(OrbitGamePreset.key) private var orbitGamePreset: OrbitGamePreset = .balanced
-    @AppStorage(OrbitPerformanceMode.key) private var orbitPerformanceMode: OrbitPerformanceMode = .defaultMode
-    @State private var orbitLANLabOpen = false
     @State private var page: Page = Self.initialPage
     private static let initialPage: Page = {
         #if DEBUG
@@ -176,19 +165,7 @@ private struct OrbitDashboard: View {
     }()
     @State private var providerReturn: Page = .home
     @State private var externalError = false
-    @State private var labReport = ""
-    @State private var labWorker: Task<String, Never>?
-    @State private var coreMLMessage = ""
-    @State private var motionReport = ""
-    @State private var neuralReport = ""
-    @State private var neuralCapture = false
-    @State private var neuralImage: Data?
-    @State private var neuralWorker: Task<OrbitNeuralR10Lab.Report, Never>?
-    private var testingHardware: Bool { labWorker != nil || neuralWorker != nil }
-    @State private var neuralTested: Set<OrbitNeuralCandidate> = []
-
-    @AppStorage("orbit.coreml.calibration.v1") private var coreMLReport = ""
-    @Environment(\.scenePhase) private var orbitScenePhase
+    @State private var confirmSignOut = false
     private let accent = Color(red: 0.30, green: 0.89, blue: 0.83)
     private let panel = Color(red: 0.105, green: 0.123, blue: 0.14)
     private let graphite = Color(red: 0.044, green: 0.055, blue: 0.066)
@@ -213,9 +190,8 @@ private struct OrbitDashboard: View {
                     case .providers: providerPage
                     case .cloud: cloudPage
                     case .console: consolePage
-                    case .settings: labSettingsPage
-                    case .hardware: hardwarePage
-                    case .advanced: advancedSettingsPage
+                    case .settings: playSettingsPage
+                    case .licenses: LicensesView { go(.settings) }
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -230,17 +206,16 @@ private struct OrbitDashboard: View {
             if connected { nav.activateConnectedPad() }
         }
         .onChange(of: page) { _, _ in nav.resetFocus() }
-        .onChange(of: orbitScenePhase) { _, phase in
-            if phase != .active { labWorker?.cancel(); neuralWorker?.cancel() }
+        .confirmationDialog("Von Xbox abmelden?", isPresented: $confirmSignOut, titleVisibility: .visible) {
+            Button("Abmelden", role: .destructive) { auth.signOut() }
+            Button("Abbrechen", role: .cancel) {}
         }
-        .sheet(isPresented: $orbitLANLabOpen) { OrbitLANLab() }
         .alert("Browser konnte nicht geöffnet werden", isPresented: $externalError) {
             Button("OK", role: .cancel) {}
         } message: { Text("Öffne den Dienst in Safari.") }
     }
 
     private func go(_ destination: Page) {
-        guard !testingHardware else { return }
         if destination == .cloud || destination == .console { providerReturn = page == .providers ? .providers : .home }
         page = destination
     }
@@ -248,8 +223,7 @@ private struct OrbitDashboard: View {
         switch page {
         case .cloud, .console: go(providerReturn)
         case .providers, .settings: go(.home)
-        case .hardware: go(.settings)
-        case .advanced: go(.hardware)
+        case .licenses: go(.settings)
         case .home: break
         }
     }
@@ -282,7 +256,7 @@ private struct OrbitDashboard: View {
     private var activeTab: Page {
         switch page {
         case .cloud, .console: providerReturn
-        case .hardware, .advanced: .settings
+        case .licenses: .settings
         default: page
         }
     }
@@ -490,17 +464,7 @@ private struct OrbitDashboard: View {
         accountGate { ConsoleListView() }
     }
 
-    private var advancedSettingsPage: some View {
-        VStack(spacing: 8) {
-            XboxChoiceRow(id: "orbit-performance-mode", title: "Hardware-Leistung",
-                          caution: "Maximale Dauerleistung erlaubt höheren Stromverbrauch. Temperatur, Stromsparmodus und Originalbilder behalten Vorrang.",
-                          options: OrbitPerformanceMode.allCases, label: \.label, selection: $orbitPerformanceMode)
-                .padding(.horizontal, 22)
-            accountGate { SettingsView() }
-        }
-    }
-
-    private var labSettingsPage: some View {
+    private var playSettingsPage: some View {
         PadScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 selectionGroup(
@@ -520,16 +484,13 @@ private struct OrbitDashboard: View {
                     },
                     selection: $videoOutput
                 )
-                orbitButton("orbit-advanced-settings", priority: -2, corner: 11) { go(.hardware) } label: {
-                    HStack(spacing: 8) {
-                        Label("Erweitert", systemImage: "slider.horizontal.3")
-                        Spacer(minLength: 0)
-                        Image(systemName: "chevron.right").accessibilityHidden(true)
+                HStack(spacing: 8) {
+                    if auth.state == .signedIn {
+                        settingsAction("orbit-signout", "Abmelden", "rectangle.portrait.and.arrow.right") {
+                            confirmSignOut = true
+                        }
                     }
-                    .font(.subheadline)
-                    .foregroundStyle(muted)
-                    .padding(.horizontal, 11)
-                    .frame(minHeight: 44)
+                    settingsAction("orbit-license", "Lizenzen", "doc.text") { go(.licenses) }
                 }
             }.padding(.horizontal, 22).padding(.vertical, 8)
         }
@@ -568,125 +529,13 @@ private struct OrbitDashboard: View {
         }
     }
 
-    private var hardwarePage: some View {
-        PadScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                Text("Hardware-Kalibrierung").font(.title2.bold()).foregroundStyle(.white)
-                Text("Nur außerhalb des Spiels. Lokale Messung; keine Daten werden hochgeladen. CleanVision Live nutzt CPU + Neural Engine (GPU ausgeschlossen); die tatsächliche Hardwarezuordnung ist noch zu messen.")
-                    .font(.caption).foregroundStyle(.secondary)
-                if testingHardware {
-                    ProgressView("Hardware-Test läuft …")
-                    shortcut("orbit-cancel-lab", "Abbrechen", "Stoppt nach dem aktuellen API-Aufruf", "xmark.circle") {
-                        labWorker?.cancel(); neuralWorker?.cancel()
-                    }
-                } else {
-                    shortcut("orbit-classic-advanced", "Weitere Einstellungen", "Klassische Streaming-Optionen", "gearshape") { go(.advanced) }
-                    shortcut("orbit-coreml-lab", "CleanVision · 128 × 128", "CPU / CPU+ANE / CPU+GPU / Alle", "brain.head.profile") { startCoreMLLab() }
-                    shortcut("orbit-coreml-live-lab", "CleanVision · 640 × 360", "Live-Modell · echte Inferenzgröße", "waveform.path") { startCoreMLLab(live: true) }
-                    Text("ORBIT Neural Hub R10").font(.headline).foregroundStyle(.white)
-                    Text("Ausgewogen und Feindetails haben Laborkandidaten. Direkt verwendet kein neuronales Modell. Keines der R10-Modelle verändert das Live-Bild.")
-                        .font(.caption).foregroundStyle(.secondary)
-                    XboxChoiceRow(id: "orbit-r10-source", title: "R10-Testbild",
-                                  detail: "Xbox-Bildpaar: zuvor eine Bewegungsprobe aufnehmen. Verbleibt im RAM und wird einmalig verbraucht.",
-                                  options: [false, true], label: { $0 ? "Xbox-Bildpaar" : "Synthetisch" },
-                                  selection: $neuralCapture)
-                    ForEach(OrbitNeuralCandidate.allCases, id: \.self) { candidate in
-                        let asset = candidate.compiledURL != nil
-                        let measured = neuralTested.contains(candidate)
-                        shortcut("orbit-r10-\(candidate.rawValue)", candidate.title,
-                                 "\(candidate.profile) · \(asset ? "Gebündelt" : "Nicht verfügbar") · \(measured ? "Auf diesem Gerät gemessen" : "Noch nicht gemessen") · Live: inaktiv",
-                                 "brain.head.profile") { startNeuralLab(candidate) }
-                    }
-                    XboxChoiceRow(id: "orbit-link-preset", title: "Xbox Link · Transporttest",
-                                  caution: "Gilt erst beim nächsten Streamstart. Auflösung bleibt unverändert.",
-                                  options: OrbitLinkProfile.allCases, label: \.label, selection: $orbitLinkProfile)
-                    shortcut("orbit-lan-lab", "Xbox lokal prüfen", "Erreichbarkeit und Messverlauf", "wifi") { orbitLANLabOpen = true }
-                    shortcut("orbit-motion-synthetic", "Motion · Referenztest", "Metal · bekannte Verschiebung", "viewfinder") { startMotionLab(useCapture: false) }
-                    shortcut("orbit-motion-captured", "Motion · Xbox-Bildpaar (HUD-Schutz)", OrbitMotionCapture.shared.status(), "film") { startMotionLab(useCapture: true) }
-                    shortcut("orbit-motion-clear", "Bildpaar löschen", "Nur flüchtiger Speicher", "trash") { OrbitMotionCapture.shared.clear(); motionReport = "Bildpaar gelöscht." }
-                    shortcut("orbit-metal4-lab", "Metal 4 testen", "Ergebnisvergleich mit klassischem Metal", "cpu") {
-                        guard !StreamSession.hasActive else { labReport = "Bitte zuerst den Stream beenden."; return }
-                        guard ProcessInfo.processInfo.thermalState == .nominal || ProcessInfo.processInfo.thermalState == .fair,
-                              !ProcessInfo.processInfo.isLowPowerModeEnabled else { labReport = "Temperatur oder Stromsparmodus: Test nicht gestartet."; return }
-                        labReport = OrbitMetal4Lab.run()
-                    }
-                }
-                if !neuralReport.isEmpty {
-                    Text("Letzte R10-Messung").font(.headline).foregroundStyle(.white)
-                    Text(neuralReport).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
-                    ShareLink(item: neuralReport) { Label("R10-Messung teilen", systemImage: "square.and.arrow.up") }
-                    if let neuralImage, let image = UIImage(data: neuralImage) {
-                        Text("Links: bilinear · rechts: ArtCNN. Von oben: Ecke unten links, Bildmitte, Ecke oben rechts.")
-                            .font(.caption).foregroundStyle(.secondary)
-                        Image(uiImage: image).resizable().interpolation(.none).scaledToFit()
-                            .accessibilityLabel("Vergleich der drei lokalen Xbox-Bildausschnitte. Links bilinear, rechts ArtCNN.")
-                    }
-                }
-                if !motionReport.isEmpty {
-                    Text("Motion-Labor").font(.headline).foregroundStyle(.white)
-                    Text(motionReport).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
-                    ShareLink(item: motionReport) { Label("Motion-Messung teilen", systemImage: "square.and.arrow.up") }
-                }
-                if !coreMLMessage.isEmpty { Text(coreMLMessage).font(.caption).foregroundStyle(accent) }
-                if !coreMLReport.isEmpty {
-                    Text("Letzter Core-ML-Test").font(.headline).foregroundStyle(.white)
-                    Text(coreMLReport).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
-                }
-                if !labReport.isEmpty { Text(labReport).font(.caption).foregroundStyle(.secondary) }
-                Text("Live-Schutz: CleanVision nur bei stabiler Leistung und mindestens 28/30 rechtzeitigen Modellergebnissen. Kein Wechsel der Stream-Auflösung.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }.padding(16)
-        }
-    }
-
-    private func startNeuralLab(_ candidate: OrbitNeuralCandidate) {
-        guard !testingHardware, !StreamSession.hasActive else { return }
-        neuralTested.remove(candidate)
-        neuralImage = nil
-        let useCapture = neuralCapture
-        let worker = Task.detached(priority: .utility) {
-            await OrbitNeuralR10Lab.shared.run(candidate, useCapture: useCapture)
-        }
-        neuralWorker = worker
-        Task { @MainActor in
-            let result = await worker.value
-            if worker.isCancelled {
-                neuralReport = "R10-Test abgebrochen."
-            } else {
-                if result.completed { neuralTested.insert(candidate) }
-                neuralReport = result.text
-                neuralImage = result.comparison
-            }
-            neuralWorker = nil
-            nav.resetFocus()
-        }
-    }
-
-    private func startMotionLab(useCapture: Bool) {
-        guard !testingHardware, !StreamSession.hasActive else { return }
-        let worker = Task.detached(priority: .utility) { await OrbitMotionLab.run(useCapture: useCapture) }
-        labWorker = worker
-        Task { @MainActor in
-            let result = await worker.value
-            motionReport = worker.isCancelled ? "Test abgebrochen." : result
-            labWorker = nil; nav.resetFocus()
-        }
-    }
-
-    private func startCoreMLLab(live: Bool = false) {
-        guard !testingHardware, !StreamSession.hasActive else { return }
-        coreMLMessage = ""
-        let worker = Task.detached(priority: .utility) { await OrbitCoreMLLab.run(live: live) }
-        labWorker = worker
-        Task { @MainActor in
-            let result = await worker.value
-            if worker.isCancelled { coreMLMessage = "Test abgebrochen." }
-            else {
-                coreMLReport = Date().formatted(date: .abbreviated, time: .shortened) + "\n" + result
-                log("OrbitCoreML", result)
-            }
-            labWorker = nil
-            nav.resetFocus()
+    private func settingsAction(_ id: String, _ title: String, _ icon: String, action: @escaping () -> Void) -> some View {
+        orbitButton(id, priority: -2, corner: 11, action: action) {
+            Label(title, systemImage: icon)
+                .font(.subheadline)
+                .foregroundStyle(muted)
+                .padding(.horizontal, 10)
+                .frame(minHeight: 44)
         }
     }
 
@@ -1257,299 +1106,6 @@ private enum OrbitMotionLab {
             return lines.joined(separator:"\n")
         } catch { return "Motion-Labor abgebrochen: \(error). Bei GPU-Timeout App neu starten." }
         #endif
-    }
-}
-#endif
-
-#if os(iOS)
-/// The registry selects candidates to measure, not models to enable. There is intentionally no
-/// renderer call into R10 until representative game quality, deadline, and hardware traces qualify.
-private enum OrbitNeuralCandidate: String, CaseIterable, Hashable, Sendable {
-    case c4f16 = "ArtCNN_C4F16"
-    case c4f16DS = "ArtCNN_C4F16_DS"
-    case c4f32 = "ArtCNN_C4F32"
-
-    var title: String {
-        switch self {
-        case .c4f16: "ArtCNN C4F16"
-        case .c4f16DS: "ArtCNN C4F16 DS"
-        case .c4f32: "ArtCNN C4F32"
-        }
-    }
-
-    var profile: String {
-        switch self {
-        case .c4f16: "Kandidat für Ausgewogen"
-        case .c4f16DS: "Kandidat für Feindetails"
-        case .c4f32: "Nur Hardware-Labor"
-        }
-    }
-
-    static func candidate(for preset: OrbitGamePreset) -> Self? {
-        switch preset {
-        case .balanced: .c4f16
-        case .details: .c4f16DS
-        case .direct: nil
-        }
-    }
-
-    var compiledURL: URL? {
-        Bundle.main.url(forResource: rawValue, withExtension: "mlmodelc", subdirectory: "OrbitNeural")
-    }
-}
-
-/// Serial across scenes and across model choices. Re-entrancy is guarded over every async prediction.
-private actor OrbitNeuralR10Lab {
-    static let shared = OrbitNeuralR10Lab()
-    private static let trace = OSLog(subsystem: Bundle.main.bundleIdentifier ?? "app.igreenlight.turbo", category: "OrbitNeuralR10")
-    private var running = false
-
-    struct Report: Sendable {
-        let completed: Bool
-        let text: String
-        var comparison: Data? = nil
-    }
-
-    private enum LabError: LocalizedError {
-        case streaming, pressure, contract, nonFinite, deadline, noCapture, image
-        var errorDescription: String? {
-            switch self {
-            case .streaming: "Laufender Stream: Offline-Test gestoppt."
-            case .pressure: "Temperatur oder Stromsparmodus: Offline-Test gestoppt."
-            case .contract: "Unerwarteter Modelleingang oder -ausgang. Test abgebrochen."
-            case .nonFinite: "Die Ausgabe enthält ungültige Werte."
-            case .deadline: "Die Inferenz hat das Zeitlimit der Labormessung überschritten."
-            case .noCapture: "Kein gültiges Xbox-Bildpaar im RAM. Erst im Stream unter Erweitert eine Bewegungsprobe aufnehmen."
-            case .image: "Das lokale Vergleichsbild konnte nicht erstellt werden."
-            }
-        }
-    }
-
-    private func checkEnvironment() async throws {
-        try Task.checkCancellation()
-        if await MainActor.run(body: { StreamSession.hasActive }) { throw LabError.streaming }
-        let info = ProcessInfo.processInfo
-        guard !info.isLowPowerModeEnabled, info.thermalState == .nominal || info.thermalState == .fair else {
-            throw LabError.pressure
-        }
-    }
-
-    private func planDescription(url: URL, configuration: MLModelConfiguration) async -> String {
-        guard let plan = try? await MLComputePlan.load(contentsOf: url, configuration: configuration),
-              case .program(let program) = plan.modelStructure,
-              let function = program.functions["main"]
-        else { return "Core-ML-Plan nicht verfügbar; tatsächliche Ausführung nicht nachgewiesen." }
-        var cpu = 0, ane = 0, gpu = 0, unknown = 0
-        for operation in function.block.operations {
-            guard let usage = plan.deviceUsage(for: operation) else { unknown += 1; continue }
-            switch usage.preferred {
-            case .cpu: cpu += 1
-            case .neuralEngine: ane += 1
-            case .gpu: gpu += 1
-            @unknown default: unknown += 1
-            }
-        }
-        return "Core-ML-Plan (bevorzugte Geräte, oberste Operationen): ANE \(ane), CPU \(cpu), GPU \(gpu), unbekannt \(unknown). Kein Laufzeitnachweis."
-    }
-
-    private func prediction(_ model: MLModel, from provider: MLFeatureProvider, traced: Bool) async throws -> MLFeatureProvider {
-        let id = OSSignpostID(log: Self.trace)
-        if traced { os_signpost(.begin, log: Self.trace, name: "R10-Prediction", signpostID: id) }
-        defer {
-            if traced { os_signpost(.end, log: Self.trace, name: "R10-Prediction", signpostID: id) }
-        }
-        return try await model.prediction(from: provider)
-    }
-
-    private func provider(_ luma: [Float]) throws -> MLDictionaryFeatureProvider {
-        let input = try MLMultiArray(shape: [1, 1, 128, 128], dataType: .float32)
-        for y in 0..<128 {
-            for x in 0..<128 {
-                input[[0, 0, NSNumber(value: y), NSNumber(value: x)]] = NSNumber(value: luma[y * 128 + x])
-            }
-        }
-        return try MLDictionaryFeatureProvider(dictionary: ["luma": MLFeatureValue(multiArray: input)])
-    }
-
-    private func values(_ result: MLFeatureProvider) throws -> [Float] {
-        guard let output = result.featureValue(for: "upscaled")?.multiArrayValue,
-              output.shape.map(\.intValue) == [1, 1, 256, 256] else { throw LabError.contract }
-        var values: [Float] = []
-        values.reserveCapacity(256 * 256)
-        for y in 0..<256 {
-            if y % 32 == 0 { try Task.checkCancellation() }
-            for x in 0..<256 {
-                let v = output[[0, 0, NSNumber(value: y), NSNumber(value: x)]].floatValue
-                guard v.isFinite else { throw LabError.nonFinite }
-                values.append(v)
-            }
-        }
-        return values
-    }
-
-    private func capturedCrops() throws -> [[Float]] {
-        guard let pair = OrbitMotionCapture.shared.take() else { throw LabError.noCapture }
-        let pixel = pair.b
-        let fmt = CVPixelBufferGetPixelFormatType(pixel)
-        guard (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
-               fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange),
-              CVPixelBufferGetPlaneCount(pixel) >= 1,
-              CVPixelBufferLockBaseAddress(pixel, .readOnly) == kCVReturnSuccess
-        else { throw LabError.noCapture }
-        defer { CVPixelBufferUnlockBaseAddress(pixel, .readOnly) }
-        guard let raw = CVPixelBufferGetBaseAddressOfPlane(pixel, 0) else { throw LabError.noCapture }
-        let width = CVPixelBufferGetWidthOfPlane(pixel, 0), height = CVPixelBufferGetHeightOfPlane(pixel, 0)
-        let stride = CVPixelBufferGetBytesPerRowOfPlane(pixel, 0)
-        guard width >= 128, height >= 128, stride >= width else { throw LabError.noCapture }
-        let bytes = raw.assumingMemoryBound(to: UInt8.self)
-        let full = fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-        let locations: [(Double, Double)] = [(0.12, 0.87), (0.50, 0.50), (0.87, 0.13)]
-        return locations.map { fx, fy in
-            let x0 = min(width - 128, max(0, Int(Double(width) * fx) - 64))
-            let y0 = min(height - 128, max(0, Int(Double(height) * fy) - 64))
-            var crop: [Float] = []
-            crop.reserveCapacity(128 * 128)
-            for y in y0..<y0 + 128 {
-                for x in x0..<x0 + 128 {
-                    let v = Float(bytes[y * stride + x])
-                    crop.append(full ? v / 255 : min(1, max(0, (v - 16) / 219)))
-                }
-            }
-            return crop
-        }
-    }
-
-    private func comparisonPNG(_ crops: [[Float]], outputs: [[Float]]) throws -> Data {
-        guard crops.count == 3, outputs.count == 3 else { throw LabError.image }
-        let gutter = 4, side = 256, width = 516, height = 776
-        var pixels = [UInt8](repeating: 22, count: width * height)
-        for i in 0..<3 {
-            let crop = crops[i], output = outputs[i]
-            for y in 0..<side {
-                if y % 32 == 0 { try Task.checkCancellation() }
-                let sy = min(127, max(0, (Float(y) + 0.5) * 0.5 - 0.5))
-                let y0 = Int(sy), y1 = min(127, y0 + 1), dy = sy - Float(y0)
-                for x in 0..<side {
-                    let sx = min(127, max(0, (Float(x) + 0.5) * 0.5 - 0.5))
-                    let x0 = Int(sx), x1 = min(127, x0 + 1), dx = sx - Float(x0)
-                    let a = crop[y0 * 128 + x0] * (1 - dx) + crop[y0 * 128 + x1] * dx
-                    let b = crop[y1 * 128 + x0] * (1 - dx) + crop[y1 * 128 + x1] * dx
-                    let start = (i * (side + gutter) + y) * width + x
-                    pixels[start] = UInt8((min(1, max(0, a * (1 - dy) + b * dy)) * 255).rounded())
-                    pixels[start + side + gutter] = UInt8((min(1, max(0, output[y * side + x])) * 255).rounded())
-                }
-            }
-        }
-        let encoded = NSMutableData()
-        guard let provider = CGDataProvider(data: Data(pixels) as CFData),
-              let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 8,
-                                  bytesPerRow: width, space: CGColorSpaceCreateDeviceGray(),
-                                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
-                                  provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent),
-              let dest = CGImageDestinationCreateWithData(encoded as CFMutableData, UTType.png.identifier as CFString, 1, nil)
-        else { throw LabError.image }
-        CGImageDestinationAddImage(dest, image, nil)
-        guard CGImageDestinationFinalize(dest) else { throw LabError.image }
-        return encoded as Data
-    }
-
-    func run(_ candidate: OrbitNeuralCandidate, useCapture: Bool) async -> Report {
-        #if targetEnvironment(simulator)
-        return Report(completed: false, text: "Simulator: kein Hardwaretest. Für ANE und Laufzeit auf dem iPhone messen.")
-        #else
-        guard !running else { return Report(completed: false, text: "Ein R10-Modell wird bereits geprüft.") }
-        guard let url = candidate.compiledURL else {
-            return Report(completed: false, text: "\(candidate.title) ist nicht in diesem Build gebündelt.")
-        }
-        running = true
-        defer { running = false }
-        do {
-            try await checkEnvironment()
-            let configuration = MLModelConfiguration()
-            configuration.computeUnits = .cpuAndNeuralEngine
-            let modelStart = ProcessInfo.processInfo.systemUptime
-            let model = try MLModel(contentsOf: url, configuration: configuration)
-            let loadMS = (ProcessInfo.processInfo.systemUptime - modelStart) * 1000
-            let inputShape = [1, 1, 128, 128]
-            let outputShape = [1, 1, 256, 256]
-            guard let inputDescription = model.modelDescription.inputDescriptionsByName["luma"]?.multiArrayConstraint,
-                  inputDescription.shape.map(\.intValue) == inputShape,
-                  inputDescription.dataType == .float32,
-                  let outputDescription = model.modelDescription.outputDescriptionsByName["upscaled"]?.multiArrayConstraint,
-                  outputDescription.shape.map(\.intValue) == outputShape,
-                  outputDescription.dataType == .float32
-            else { throw LabError.contract }
-
-            // Gradient, hard edges and a deterministic micro-pattern. This is input validation,
-            // not GTA footage and not evidence that the image looks better in a real stream.
-            let crops = useCapture ? try capturedCrops() : nil
-            let synthetic: [Float] = (0..<(128 * 128)).map { index in
-                let x = index % 128, y = index / 128
-                let step: Float = x < 64 ? 0.17 : 0.61
-                let gradient = Float(y) * (0.15 / 127)
-                let detail: Float = (x + y) % 7 == 0 ? 0.03 : 0
-                return step + gradient + detail
-            }
-            let frame = try provider(crops?[1] ?? synthetic)
-            for index in 0..<3 {
-                try await checkEnvironment()
-                let result = try await prediction(model, from: frame, traced: false)
-                if index == 0 { _ = try values(result) }
-            }
-            var milliseconds: [Double] = []
-            let benchmarkStart = ProcessInfo.processInfo.systemUptime
-            for _ in 0..<20 {
-                try await checkEnvironment()
-                let before = ProcessInfo.processInfo.systemUptime
-                guard before - benchmarkStart < 15 else { throw LabError.deadline }
-                let result = try await prediction(model, from: frame, traced: true)
-                let elapsed = (ProcessInfo.processInfo.systemUptime - before) * 1000
-                try await checkEnvironment()
-                guard elapsed < 2000, result.featureValue(for: "upscaled") != nil else { throw LabError.deadline }
-                milliseconds.append(elapsed)
-            }
-            milliseconds.sort()
-            let p50 = (milliseconds[9] + milliseconds[10]) * 0.5
-            let p95 = milliseconds[18]
-            let timing = String(format: "Laden %.1f ms · Inferenz p50 %.2f ms · p95 %.2f ms · Maximum %.2f ms",
-                                loadMS, p50, p95, milliseconds[19])
-            var comparison: Data?
-            if let crops {
-                var outputs: [[Float]] = []
-                for crop in crops {
-                    try await checkEnvironment()
-                    let frame = try provider(crop)
-                    let output = try await prediction(model, from: frame, traced: false)
-                    outputs.append(try values(output))
-                }
-                comparison = try comparisonPNG(crops, outputs: outputs)
-            }
-            let plan = await planDescription(url: url, configuration: configuration)
-            try await checkEnvironment()
-            return Report(completed: true, text: [
-                "\(candidate.title) · \(candidate.profile)",
-                machineID() + " · " + ProcessInfo.processInfo.operatingSystemVersionString,
-                "CPU + Neural Engine erlaubt · kein GPU-Einsatz konfiguriert.",
-                timing + " (20 Läufe, 3 Aufwärmläufe; 128 × 128 → 256 × 256)",
-                plan,
-                "Tatsächliche Zuordnung: in Instruments Core ML / Neural Engine mit R10-Prediction korrelieren.",
-                useCapture
-                    ? "Lokale Xbox-Helligkeitsausschnitte: bei feinen Strukturen, Minimap und Schrift manuell auf Halos und Unschärfe achten. Bilinear ist nicht der ORBIT-Renderer."
-                    : "Synthetischer Offline-Test: kein GTA-Qualitätsvergleich.",
-                "Kein vollständiges Stream-Zeitbudget. Live: inaktiv."
-            ].joined(separator: "\n"), comparison: comparison)
-        } catch {
-            return Report(completed: false, text: "\(candidate.title): \(error.localizedDescription) Live: inaktiv.")
-        }
-        #endif
-    }
-
-    private func machineID() -> String {
-        var info = utsname()
-        guard uname(&info) == 0 else { return "Hardware unbekannt" }
-        return withUnsafeBytes(of: &info.machine) { raw in
-            String(decoding: raw.prefix { $0 != 0 }, as: UTF8.self)
-        }
     }
 }
 #endif

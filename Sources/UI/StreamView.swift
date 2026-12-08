@@ -767,12 +767,6 @@ struct StreamMenu: View {
         if showQuickHelp {
             if session.phase == .streaming {
                 connectionHelpRow
-                if session.usesGTAAuto, let renderer = session.renderer {
-                    XboxRow(id: "orbit-motion-capture", title: "Bildprobe fürs Hardware-Labor", action: {
-                        OrbitMotionCapture.shared.arm(owner: ObjectIdentifier(renderer))
-                        isOpen = false
-                    }) { Image(systemName: "camera").foregroundStyle(Xbox.secondaryText) }
-                }
             }
             if session.target.kind == .home {
                 if session.usesGTAAuto {
