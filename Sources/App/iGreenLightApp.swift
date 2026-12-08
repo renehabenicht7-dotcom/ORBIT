@@ -60,6 +60,11 @@ struct iGreenLightApp: App {
                 .environmentObject(library)
                 .environmentObject(AppSettings.shared)
                 .onAppear { bootstrap() }
+                .task {
+                    guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
+                    await Task.yield()
+                    StreamScreen.preferHandheldLandscape()
+                }
         }
     }
     #else

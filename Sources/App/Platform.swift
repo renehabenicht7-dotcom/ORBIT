@@ -95,6 +95,19 @@ enum StreamScreen {
     static func enter() { apply(.landscape, awake: true) }
     static func leave() { apply(.allButUpsideDown, awake: false) }
 
+    /// The handheld starts in landscape when iOS permits it. Leave portrait supported for
+    /// accessibility, compact scenes and sign-in; do not touch the idle timer or external scenes.
+    static func preferHandheldLandscape() {
+        guard AppDelegate.orientations == .allButUpsideDown,
+              let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+                .first(where: { $0.activationState == .foregroundActive && $0.windows.contains(where: \.isKeyWindow) })
+        else { return }
+        guard !scene.interfaceOrientation.isLandscape else { return }
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscape)) { error in
+            log("App", "ORBIT Play landscape request refused: \(error.localizedDescription)")
+        }
+    }
+
     /// How long a stream survives the app being in the background (a glance at a message, the app switcher).
     static let backgroundGrace: TimeInterval = 20
     private static var graceTask: Task<Void, Never>?
@@ -157,12 +170,12 @@ enum StreamScreen {
         UIApplication.shared.isIdleTimerDisabled = awake
         AppDelegate.orientations = mask
         for case let scene as UIWindowScene in UIApplication.shared.connectedScenes {
-            scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { error in
-                log("App", "orientation update refused: \(error.localizedDescription)")
-            }
             for window in scene.windows {
                 var vc = window.rootViewController
                 while let c = vc { c.setNeedsUpdateOfSupportedInterfaceOrientations(); vc = c.presentedViewController }
+            }
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { error in
+                log("App", "orientation update refused: \(error.localizedDescription)")
             }
         }
     }
