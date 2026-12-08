@@ -185,7 +185,7 @@ struct PresentParams {
     float4 deband;     // xy: sampling radius in content uv, z: threshold (0 = off), w: grain amplitude
     float4 edr;        // x: peak (1 = no expansion), y: knee (linear), z: frame seed, w: 1 = linear extended-sRGB output
     float4 ambient;    // x: 1 = fill the bars, y: brightness at the picture edge, z: falloff length in picture heights, w: saturation
-    float4 sharpen;    // x: strongest negative lobe (0 = off, 0.2 = maximum), yzw: unused
+    float4 sharpen;    // x: strongest negative lobe (0 = off, 0.2 = maximum), y: 1 = bounded fine-detail luma path, zw: unused
 };
 
 static float hash12(float2 p) {
@@ -270,6 +270,17 @@ static float4 present_output(float3 c, constant PresentParams &p) {
     return float4(c, 1.0);
 }
 
+// BEGIN FINE DETAIL POLICY (scalar portion also exercised by the CPU fixture)
+static float fine_detail_delta(float centre, float mean, float lo, float hi, float lobe) {
+    // Do not sharpen tiny differences typical of flat gradients and quantization. Clamp to the
+    // observed local range rather than using black/white clipping to hide an overshoot.
+    float gate = smoothstep(2.0f / 255.0f, 9.0f / 255.0f, hi - lo);
+    float gain = min(lobe * 14.0f, 0.70f) * gate;
+    float delta = clamp((centre - mean) * gain, -6.0f / 255.0f, 6.0f / 255.0f);
+    return clamp(delta, lo - centre, hi - centre);
+}
+// END FINE DETAIL POLICY
+
 static float4 present(VOut in, texture2d<float> tex, texture2d<float> ambientTex, constant PresentParams &p,
                       constant SpatialFillWarp *warp) {
     constexpr sampler s(filter::linear, address::clamp_to_zero);
@@ -310,10 +321,25 @@ static float4 present(VOut in, texture2d<float> tex, texture2d<float> ambientTex
         float2 t = 1.0 / float2(tex.get_width(), tex.get_height());
         float3 n = tex.sample(s, uv - float2(0, t.y)).rgb, d = tex.sample(s, uv + float2(0, t.y)).rgb;
         float3 l = tex.sample(s, uv - float2(t.x, 0)).rgb, r = tex.sample(s, uv + float2(t.x, 0)).rgb;
-        float3 mn = min(c, min(min(n, d), min(l, r)));
-        float3 mx = max(c, max(max(n, d), max(l, r)));
-        float3 w = -p.sharpen.x * sqrt(saturate(min(mn, 1.0 - mx) / max(mx, 1e-4)));
-        c = saturate((c + (n + d + l + r) * w) / (1.0 + 4.0 * w));
+        if (p.sharpen.y > 0.5) {
+            // Same five texture samples as the standard filter. Apply one luminance change to RGB
+            // rather than sharpening channels independently. Leave the picture border untouched.
+            if (all(uv >= t) && all(uv <= 1.0 - t)) {
+                const float3 luma = float3(0.2126, 0.7152, 0.0722);
+                float y = dot(c, luma), yn = dot(n, luma), yd = dot(d, luma);
+                float yl = dot(l, luma), yr = dot(r, luma);
+                float lo = min(y, min(min(yn, yd), min(yl, yr)));
+                float hi = max(y, max(max(yn, yd), max(yl, yr)));
+                float delta = fine_detail_delta(y, (yn + yd + yl + yr) * 0.25, lo, hi, p.sharpen.x);
+                // Keep channels in gamut without channel-specific clipping that would create colour shifts.
+                c += float3(clamp(delta, -min(c.r, min(c.g, c.b)), 1.0 - max(c.r, max(c.g, c.b))));
+            }
+        } else {
+            float3 mn = min(c, min(min(n, d), min(l, r)));
+            float3 mx = max(c, max(max(n, d), max(l, r)));
+            float3 w = -p.sharpen.x * sqrt(saturate(min(mn, 1.0 - mx) / max(mx, 1e-4)));
+            c = saturate((c + (n + d + l + r) * w) / (1.0 + 4.0 * w));
+        }
     }
 
     if (!bar && p.deband.z > 0.0) {

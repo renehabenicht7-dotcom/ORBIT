@@ -107,6 +107,7 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
         var debandBoost: Float = 1
         var sharpness = 3
         var sharpenScale: Float = 1
+        var fineDetails = false
         var edr: EDRExpansion = .off
         var ambient = true
         var pictureAnchorY = 0.5
@@ -211,6 +212,7 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
     var debandBoost: Float { get { read(\.debandBoost) } set { write(\.debandBoost, newValue) } }
     /// Contrast-adaptive sharpening of the picture in the present pass: 0 off … 10 strongest.
     var sharpness: Int { get { read(\.sharpness) } set { write(\.sharpness, newValue) } }
+    var fineDetails: Bool { get { read(\.fineDetails) } set { write(\.fineDetails, newValue) } }
     /// Multiplier (0…1) on `sharpness`, to back the sharpening off without touching the setting.
     var sharpenScale: Float { get { read(\.sharpenScale) } set { write(\.sharpenScale, newValue) } }
     /// SDR→EDR highlight expansion. `.off` keeps the 8-bit SDR drawable.
@@ -874,6 +876,7 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
             if upscaler == .videoToolbox { parts.append(vtActive ? "VT ML \(vtStatus)" : "VT ML: \(vtStatus)") }
             parts.append(metalFXActive ? "MetalFX \(rgb.width)x\(rgb.height)→\(outW)x\(outH)" : "bilinear \(rgb.width)x\(rgb.height)→\(outW)x\(outH)")
             if upscaler != config.upscaler { parts.append("capped at \(upscaler.rawValue)") }
+            if lobe > 0 && config.fineDetails { parts.append("Fine details: bounded luma sharpening") }
             if lobe > 0 { parts.append("sharpen \(config.sharpness)" + (config.sharpenScale < 1 ? String(format: " ×%.2f", max(config.sharpenScale, 0)) : "")) }
             if config.deband { parts.append("deband" + (config.debandBoost > 1 ? String(format: " ×%.2f", min(config.debandBoost, 2)) : "")) }
             if wantAmbient { parts.append("ambient bars") }
@@ -896,7 +899,7 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
             edr: SIMD4(peak, 0.5, frameSeed, edrDrawable ? 1 : 0),
             // 75 % of the picture's brightness at its edge, down to 1/e of that 0.3 picture heights away.
             ambient: SIMD4(ambientSource != nil ? 1 : 0, 0.75, 0.3, 1.15),
-            sharpen: SIMD4(lobe, 0, 0, 0))
+            sharpen: SIMD4(lobe, config.fineDetails ? 1 : 0, 0, 0))
         // The same pass MTKView would describe: the drawable, cleared to black.
         let rpd = MTLRenderPassDescriptor()
         rpd.colorAttachments[0].texture = drawable.texture
