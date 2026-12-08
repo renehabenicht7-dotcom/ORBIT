@@ -32,6 +32,8 @@ struct StreamStats {
     var sinceFreeze: Double?
 
     var connectionSample: ConnectionSample?
+    var orbitRoute: OrbitLinkRoute = .unknown
+    var orbitJitterMs: Double?
 
     var freezeIsRecent: Bool { sinceFreeze.map { $0 < 10 } ?? false }
     var freezeLine: String {
@@ -108,6 +110,7 @@ final class StatsSampler {
             if let w = num(v["frameWidth"]), let h = num(v["frameHeight"]) { s.resolution = "\(Int(w))x\(Int(h))"; s.width = Int(w); s.height = Int(h) }
             s.packetsLost = Int(num(v["packetsLost"]) ?? 0)
             s.jitterMs = (num(v["jitter"]) ?? 0) * 1000
+            s.orbitJitterMs = num(v["jitter"]).map { $0 * 1000 }
             let bytes = num(v["bytesReceived"]) ?? 0
             let t = st.timestamp_us / 1_000_000
             let dt = num(v["totalDecodeTime"]) ?? 0, fd = num(v["framesDecoded"]) ?? 0
@@ -171,6 +174,14 @@ final class StatsSampler {
            pair.type == "candidate-pair" {
             let v = pair.values
             if let rtt = num(v["currentRoundTripTime"]) { s.rttMs = rtt * 1000 }
+            if (v["state"] as? String) == "succeeded" {
+                let local = (v["localCandidateId"] as? String).flatMap { all[$0]?.values }
+                let remote = (v["remoteCandidateId"] as? String).flatMap { all[$0]?.values }
+                s.orbitRoute = OrbitLinkRoute.classify(local: local?["candidateType"] as? String,
+                    remote: remote?["candidateType"] as? String,
+                    localAddress: (local?["address"] ?? local?["ip"]) as? String,
+                    remoteAddress: (remote?["address"] ?? remote?["ip"]) as? String)
+            }
             if let rid = v["remoteCandidateId"] as? String, let r = all[rid]?.values {
                 let type = r["candidateType"] as? String ?? "?"
                 let addr = r["address"] as? String ?? r["ip"] as? String ?? "?"
@@ -196,3 +207,172 @@ struct FreezeCounters: Equatable {
                       Int(nack - last.nack), Int(pli - last.pli), Int(dropped - last.dropped), Int(lost - last.lost), Int(pauses), resolution, fps)
     }
 }
+
+// BEGIN ORBIT XBOX LINK POLICY
+// No raw addresses, account identifiers or credentials are stored in the measurements.
+enum OrbitLinkProfile: String, CaseIterable, Hashable {
+    case standard, latency, retransmission, feedback, cap12
+    static let key = "orbit.xbox.link.profile.v1"
+    var label: String {
+        switch self {
+        case .standard: return "Standard"
+        case .latency: return "Kurzer Puffer (Test)"
+        case .retransmission: return "Paketrettung (Test)"
+        case .feedback: return "Frame-Feedback (Test)"
+        case .cap12: return "12 Mbit/s Limit (Test)"
+        }
+    }
+    var lowLatency: Bool { self == .latency }
+    var rtx: Bool { self == .retransmission }
+    var timingFeedback: Bool { self == .feedback }
+    var maxKbps: Int { self == .cap12 ? 12_000 : 0 }
+}
+
+enum OrbitLinkRoute: String, Hashable {
+    case unknown, relay, localHosts, direct
+    var label: String {
+        switch self {
+        case .unknown: return "Route nicht belegt"
+        case .relay: return "Relay (TURN)"
+        case .localHosts: return "Host ↔ Host · private IPs"
+        case .direct: return "Direkte ICE-Route (LAN nicht belegt)"
+        }
+    }
+    static func privateIPv4(_ address: String?) -> Bool {
+        guard let address else { return false }
+        let fields = address.split(separator: ".", omittingEmptySubsequences: false)
+        guard fields.count == 4, fields.allSatisfy({ !$0.isEmpty && $0.utf8.allSatisfy { (48...57).contains($0) } }) else { return false }
+        let a = fields.compactMap { UInt8($0) }
+        guard a.count == 4 else { return false }
+        return a[0] == 10 || (a[0] == 172 && (16...31).contains(a[1])) || (a[0] == 192 && a[1] == 168)
+    }
+    static func classify(local: String?, remote: String?, localAddress: String?, remoteAddress: String?) -> Self {
+        if local == "relay" || remote == "relay" { return .relay }
+        let directTypes = ["host", "srflx", "prflx"]
+        guard let local, let remote, directTypes.contains(local), directTypes.contains(remote) else { return .unknown }
+        if local == "host", remote == "host", privateIPv4(localAddress), privateIPv4(remoteAddress) { return .localHosts }
+        return .direct
+    }
+}
+
+struct OrbitLinkSample {
+    let at: Double, seconds: Double, decoded: Double
+    let lost: Double, received: Double, freezes: Int
+    let rtt: Double, jitter: Double
+    let route: OrbitLinkRoute
+    var fullHD = false
+}
+
+// Read-only advice, never reconfigures a live session. Discontinuous windows are discarded.
+struct OrbitLinkMonitor {
+    private var samples: [OrbitLinkSample] = []
+    mutating func reset() { samples.removeAll(keepingCapacity: true) }
+    mutating func observe(_ sample: OrbitLinkSample?) {
+        guard let s = sample, s.route != .unknown,
+              s.at.isFinite, (0.25...3).contains(s.seconds),
+              [s.decoded, s.lost, s.received, s.rtt, s.jitter].allSatisfy({ $0.isFinite && $0 >= 0 }), s.freezes >= 0 else { reset(); return }
+        if let last = samples.last, s.at <= last.at || s.at - last.at > 3.5 || s.route != last.route { reset() }
+        samples.append(s)
+        samples.removeAll { s.at - $0.at > 30 }
+        if samples.count > 120 { samples.removeFirst(samples.count - 120) }
+    }
+    func report(now: Double, active: OrbitLinkProfile) -> String {
+        guard let last = samples.last, now.isFinite, now >= last.at, now - last.at <= 3.5 else { return "Xbox Link: warte auf aktuelle Messwerte." }
+        let duration = samples.reduce(0.0) { $0 + $1.seconds }
+        guard duration >= 12, samples.count >= 6 else { return "Xbox Link: \(last.route.label) · Kalibrierung \(Int(duration))/12 s" }
+        let lost = samples.reduce(0.0) { $0 + $1.lost }
+        let received = samples.reduce(0.0) { $0 + $1.received }
+        guard received + lost >= 200 else { return "Xbox Link: zu wenig Paketdaten." }
+        let loss = lost / (received + lost)
+        let rtts = samples.map(\.rtt).sorted(), jitters = samples.map(\.jitter).sorted()
+        let rtt = rtts[max(0, Int(ceil(Double(rtts.count) * 0.95)) - 1)]
+        let jitter = jitters[max(0, Int(ceil(Double(jitters.count) * 0.95)) - 1)]
+        let fps = samples.reduce(0.0) { $0 + $1.decoded } / duration
+        let freezes = samples.reduce(0) { $0 + $1.freezes }
+        let advice: String
+        if last.route == .relay { advice = "Relay aktiv. Xbox per LAN-Kabel und iPhone im selben Heimnetz prüfen; ICE nicht erzwingen." }
+        else if fps < 20 { advice = "Wenig decodierte Bilder. Quelle/Decoder prüfen; kein FPS-Versprechen." }
+        else if loss >= 0.02 && freezes > 0 { advice = active == .retransmission ? "Paketrettung aktiv; mit Standard vergleichen." : "Paketverlust und Aussetzer: Paketrettung einzeln testen." }
+        else if jitter > 8 || rtt > 40 || freezes > 0 || loss > 0.005 { advice = "Schwankungen: Standard als Referenz behalten, WLAN prüfen." }
+        else if last.route == .localHosts && rtt <= 15 && jitter <= 3 { advice = active == .latency ? "Kurzer Puffer aktiv. Bildaussetzer gegen Standard vergleichen." : "Private Host-Route stabil: kurzen Puffer einzeln testen." }
+        else { advice = "Kein klarer Transportengpass. Bildausgabe separat prüfen." }
+        return String(format: "%@ · %.0f s\nRTT p95 %.1f ms · Jitter p95 %.1f ms\nVerlust %.2f %% · Decoder %.1f FPS · %d Freezes\n%@", last.route.label, duration, rtt, jitter, loss * 100, fps, freezes, advice)
+    }
+}
+// END ORBIT XBOX LINK POLICY
+
+// BEGIN ORBIT LAN CALIBRATION
+// SmartGlass discovery framing (OpenXbox simple-message documentation). No authenticated commands.
+enum OrbitDiscovery {
+    static let request = Data([0xdd,0x00,0x00,0x0a,0x00,0x00,0,0,0,0,0,6,0,0,0,2])
+    struct Reply: Equatable { let name: String; let flags: UInt32 }
+    static func parse(_ packet: Data) -> Reply? {
+        let b = Array(packet)
+        guard b.count >= 6, b.count <= 8192, b[0] == 0xdd, b[1] == 1,
+              Int(b[2])*256 + Int(b[3]) == b.count-6, b[4] == 0, b[5] == 0 else { return nil }
+        var i = 6
+        func u16() -> Int? { guard i+2 <= b.count else { return nil }; defer { i += 2 }; return Int(b[i])*256+Int(b[i+1]) }
+        func u32() -> UInt32? { guard i+4 <= b.count else { return nil }; defer { i += 4 }; return b[i..<i+4].reduce(UInt32(0)) { ($0 << 8) | UInt32($1) } }
+        func sgString(max: Int) -> String? {
+            guard let n = u16(), n > 0, n <= max, i+n < b.count, b[i+n] == 0,
+                  let s = String(bytes: b[i..<i+n], encoding: .utf8),
+                  !s.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { return nil }
+            i += n+1; return s
+        }
+        guard let flags = u32(), u16() != nil, let name = sgString(max: 128),
+              let uuid = sgString(max: 64), UUID(uuidString: uuid) != nil,
+              u32() != nil, let certificateSize = u16(), certificateSize > 0,
+              i+certificateSize == b.count, b[i] == 0x30 else { return nil }
+        // Shape check only: response is NOT authenticated, do not persist UUID or certificate.
+        return Reply(name: name, flags: flags)
+    }
+}
+
+struct OrbitCalibrationRecord: Codable, Equatable {
+    let profile: String, route: String
+    let seconds: Double, rtt95: Double, jitter95: Double, loss: Double, fps: Double
+    let freezes: Int
+    var valid: Bool {
+        OrbitLinkProfile(rawValue: profile) != nil && OrbitLinkRoute(rawValue: route) != nil && route != OrbitLinkRoute.unknown.rawValue &&
+        (20...34).contains(seconds) && [rtt95,jitter95,loss,fps].allSatisfy { $0.isFinite && $0 >= 0 } && loss <= 1 && freezes >= 0
+    }
+}
+
+extension OrbitLinkMonitor {
+    func calibration(now: Double, active: OrbitLinkProfile) -> OrbitCalibrationRecord? {
+        guard let last = samples.last, now.isFinite, now >= last.at, now-last.at <= 3.5 else { return nil }
+        // Never bridge non-1080p samples, route changes, or a gap (observe resets on discontinuity).
+        let data = Array(samples.reversed().prefix(while: { $0.fullHD }).reversed())
+        let duration = data.reduce(0.0) { $0+$1.seconds }
+        let lost = data.reduce(0.0) { $0+$1.lost }, received = data.reduce(0.0) { $0+$1.received }
+        guard data.count >= 10, duration >= 20, lost+received >= 2000 else { return nil }
+        func p95(_ x: [Double]) -> Double { let s=x.sorted(); return s[max(0,Int(ceil(Double(s.count)*0.95))-1)] }
+        let record = OrbitCalibrationRecord(profile: active.rawValue, route: last.route.rawValue, seconds: duration,
+            rtt95: p95(data.map(\.rtt)), jitter95: p95(data.map(\.jitter)), loss: lost/(received+lost),
+            fps: data.reduce(0.0) { $0+$1.decoded }/duration, freezes: data.reduce(0) { $0+$1.freezes })
+        return record.valid ? record : nil
+    }
+}
+
+enum OrbitCalibrationStore {
+    static let key = "orbit.xbox.link.calibration.v1"
+    static func decode(_ data: Data?) -> [OrbitCalibrationRecord] {
+        guard let data, data.count <= 128_000, let records = try? JSONDecoder().decode([OrbitCalibrationRecord].self, from: data) else { return [] }
+        return Array(records.filter(\.valid).suffix(60))
+    }
+    static func load() -> [OrbitCalibrationRecord] { decode(UserDefaults.standard.data(forKey: key)) }
+    static func save(_ record: OrbitCalibrationRecord) -> Bool {
+        guard record.valid, let encoded = try? JSONEncoder().encode(Array((load()+[record]).suffix(60))) else { return false }
+        UserDefaults.standard.set(encoded, forKey: key); return true
+    }
+    static func summary(_ records: [OrbitCalibrationRecord], route: OrbitLinkRoute) -> String {
+        func median(_ xs: [Double]) -> Double { let s=xs.sorted(); return (s[(s.count-1)/2]+s[s.count/2])/2 }
+        let local = records.filter { $0.valid && $0.route == route.rawValue }
+        guard !local.isEmpty else { return "Noch keine gespeicherten Full-HD-Vergleiche für diese Route." }
+        return OrbitLinkProfile.allCases.compactMap { p -> String? in
+            let a = local.filter { $0.profile == p.rawValue }; guard !a.isEmpty else { return nil }
+            return String(format: "%@ · %d Sitzung(en)\nRTT p95 %.1f ms · Jitter p95 %.1f ms\nVerlust %.2f %% · Decoder %.1f FPS · Freezes/min %.1f", p.label, a.count, median(a.map(\.rtt95)), median(a.map(\.jitter95)), median(a.map(\.loss))*100, median(a.map(\.fps)), median(a.map { Double($0.freezes)*60/$0.seconds }))
+        }.joined(separator: "\n\n")
+    }
+}
+// END ORBIT LAN CALIBRATION

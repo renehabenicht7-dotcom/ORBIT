@@ -32,6 +32,19 @@ final class StreamSession: ObservableObject {
 
     @Published var phase: Phase = .starting
     @Published var stats = StreamStats()
+    let orbitLinkProfile = OrbitLinkProfile(rawValue: UserDefaults.standard.string(forKey: OrbitLinkProfile.key) ?? "") ?? .standard
+    private var orbitLinkMonitor = OrbitLinkMonitor()
+    @Published private(set) var orbitCalibrationSaved = false
+    @Published private(set) var orbitCalibrationStatus = "Noch keine Messung gespeichert."
+    func saveOrbitCalibration() {
+        guard usesGTAAuto, phase == .streaming, !orbitCalibrationSaved else { return }
+        guard let record = orbitLinkMonitor.calibration(now: ProcessInfo.processInfo.systemUptime, active: orbitLinkProfile) else {
+            orbitCalibrationStatus = "Mindestens 20 s zusammenhängende Full-HD-Messdaten erforderlich."; return
+        }
+        guard OrbitCalibrationStore.save(record) else { orbitCalibrationStatus = "Speichern fehlgeschlagen."; return }
+        orbitCalibrationSaved = true; orbitCalibrationStatus = "Messung lokal gespeichert."
+    }
+    @Published private(set) var orbitLinkReport = "Xbox Link: warte auf aktuelle Messwerte."
     @Published var dialog: Dialog?
     @Published var serverVideoSize: (Int, Int)?
     @Published var decodedSize: (Int, Int)?
@@ -42,8 +55,54 @@ final class StreamSession: ObservableObject {
     let gameProfile: TurboGameProfile?
     var usesGTAAuto: Bool { gameProfile != nil }
     @Published private(set) var gtaControllerOnPhone = false
-    @Published private(set) var gtaComparisonBypass = false
-    @Published private(set) var gtaFineDetails = false
+    @Published private(set) var gtaComparisonBypass = OrbitGamePreset.saved.bypass
+    @Published private(set) var gtaFineDetails = OrbitGamePreset.saved.picture == .details
+    @Published private(set) var orbitPictureProfile: OrbitPictureProfile = OrbitGamePreset.saved.picture
+    @Published private(set) var orbitPerformanceMode = OrbitPerformanceMode(rawValue:
+        UserDefaults.standard.string(forKey: OrbitPerformanceMode.key) ?? "") ?? .defaultMode
+    func selectOrbitPerformanceMode(_ mode: OrbitPerformanceMode) {
+        guard usesGTAAuto, mode != orbitPerformanceMode else { return }
+        orbitPerformanceMode = mode
+        UserDefaults.standard.set(mode.rawValue, forKey: OrbitPerformanceMode.key)
+        renderer?.orbitPerformanceMode = mode
+        renderer?.frameGenerationKeepsGPUAwake = mode.keepsGPUAwake
+        log("OrbitPerformance", "Mode: \(mode.rawValue); negotiated resolution unchanged")
+    }
+    #if os(iOS)
+    @Published private(set) var orbitStandardPreset = OrbitGamePreset.saved
+    @Published private var orbitStandardOverride: Bool?
+    var orbitStandardInterpolation: Bool { orbitStandardFrameGeneration != .off }
+    private var orbitStandardFrameGeneration: FrameGeneration {
+        if let requested = orbitStandardOverride {
+            return !requested ? .off : settings.frameGeneration == .off ? .turbo : settings.frameGeneration
+        }
+        return orbitStandardPreset == .direct ? .off : settings.frameGeneration
+    }
+    func selectOrbitStandardPreset(_ preset: OrbitGamePreset) {
+        guard !usesGTAAuto else { return }
+        orbitStandardPreset = preset
+        orbitStandardOverride = nil
+        UserDefaults.standard.set(preset.rawValue, forKey: OrbitGamePreset.key)
+        applySettings()
+    }
+    func setOrbitStandardInterpolation(_ enabled: Bool) {
+        guard !usesGTAAuto else { return }
+        orbitStandardOverride = enabled
+        applySettings()
+    }
+    #endif
+    var orbitGamePreset: OrbitGamePreset? {
+        OrbitGamePreset.matching(picture: orbitPictureProfile, bypass: gtaComparisonBypass)
+    }
+    func selectOrbitGamePreset(_ preset: OrbitGamePreset) {
+        guard usesGTAAuto else { return }
+        orbitPictureProfile = preset.picture
+        gtaFineDetails = preset.picture == .details
+        gtaComparisonBypass = preset.bypass
+        UserDefaults.standard.set(preset.rawValue, forKey: OrbitGamePreset.key)
+        applySettings()
+        log("OrbitPreset", "Game preset: \(preset.rawValue); resolution unchanged")
+    }
     private(set) var gtaThermalTransitionCount = 0
     private var lastGTAThermalState: ProcessInfo.ThermalState?
     private var streamQuality: StreamQuality { gameProfile?.streamQuality ?? settings.quality }
@@ -58,9 +117,15 @@ final class StreamSession: ObservableObject {
     }
 
     func setGTAFineDetails(_ value: Bool) {
-        guard usesGTAAuto, value != gtaFineDetails else { return }
-        gtaFineDetails = value
-        renderer?.fineDetails = value
+        setOrbitPictureProfile(value ? .details : .balanced)
+    }
+
+    func setOrbitPictureProfile(_ profile: OrbitPictureProfile) {
+        guard usesGTAAuto, profile != orbitPictureProfile else { return }
+        orbitPictureProfile = profile
+        gtaFineDetails = profile == .details || profile.usesML
+        renderer?.setOrbitPictureProfile(profile)
+        log("OrbitPicture", "Preset: \(profile.rawValue); negotiated resolution unchanged")
     }
 
     var gtaModeLabel: String {
@@ -74,11 +139,7 @@ final class StreamSession: ObservableObject {
     }
 
     var gtaNetworkLabel: String {
-        switch stats.path.split(separator: " ").first?.lowercased() {
-        case "relay": return "Relay"
-        case "host", "srflx", "prflx", "direct": return "Direkt"
-        default: return "Route wird erkannt"
-        }
+        stats.orbitRoute.label
     }
 
     var gtaThermalLabel: String {
@@ -223,9 +284,10 @@ final class StreamSession: ObservableObject {
 
             phase = .connecting("Stream-Verbindung wird vorbereitet …")
             let rtc = try WebRTCClient(options: .init(codec: gameProfile?.codec ?? settings.codecPreference, onlyPreferredCodec: !usesGTAAuto && settings.codecOnlyPreferred,
-                                                  maxVideoBitrateKbps: usesGTAAuto ? 0 : settings.maxVideoBitrateKbps, offerRTX: !usesGTAAuto && settings.offerRTX,
-                                                  lowLatencyPlayout: !usesGTAAuto && settings.lowLatencyPlayout, fastAudioCatchUp: !usesGTAAuto && settings.fastAudioCatchUp,
-                                                  frameTimingFeedback: !usesGTAAuto && settings.frameTimingFeedback, stunServers: stun))
+                                                  maxVideoBitrateKbps: usesGTAAuto ? orbitLinkProfile.maxKbps : settings.maxVideoBitrateKbps, offerRTX: usesGTAAuto ? orbitLinkProfile.rtx : settings.offerRTX,
+                                                  lowLatencyPlayout: usesGTAAuto ? orbitLinkProfile.lowLatency : settings.lowLatencyPlayout, fastAudioCatchUp: !usesGTAAuto && settings.fastAudioCatchUp,
+                                                  frameTimingFeedback: usesGTAAuto ? orbitLinkProfile.timingFeedback : settings.frameTimingFeedback, stunServers: stun))
+            if usesGTAAuto { log("OrbitLink", "Transport preset: \(orbitLinkProfile.rawValue); resolution policy unchanged") }
             self.rtc = rtc
             if rtc.options.offerRTX || rtc.options.lowLatencyPlayout || rtc.options.fastAudioCatchUp || rtc.options.frameTimingFeedback {
                 log("Stream", "experimental transport: RTX \(rtc.options.offerRTX), low-latency playout \(rtc.options.lowLatencyPlayout), fast audio catch-up \(rtc.options.fastAudioCatchUp), frame timing feedback \(rtc.options.frameTimingFeedback)")
@@ -516,6 +578,15 @@ final class StreamSession: ObservableObject {
                 s.frameRateNote = self.protectFrameRate()
                 s.upscale = self.renderer?.upscaleStatus ?? "-"
                 s.serverSize = self.serverVideoSize.map { "\($0.0)x\($0.1)" }
+                if self.usesGTAAuto {
+                    let now = ProcessInfo.processInfo.systemUptime
+                    if self.phase == .streaming, let c = s.connectionSample, let lost = c.lost,
+                       let received = c.received, let rtt = s.rttMs, let jitter = s.orbitJitterMs {
+                        self.orbitLinkMonitor.observe(.init(at: now, seconds: c.seconds, decoded: c.decoded,
+                            lost: lost, received: received, freezes: c.freezes, rtt: rtt, jitter: jitter, route: s.orbitRoute, fullHD: s.width == 1920 && s.height == 1080))
+                    } else { self.orbitLinkMonitor.reset() }
+                    self.orbitLinkReport = self.orbitLinkMonitor.report(now: now, active: self.orbitLinkProfile)
+                }
                 self.stats = s
             }
         }
@@ -605,12 +676,13 @@ final class StreamSession: ObservableObject {
             renderer?.spatialFillHUD = false
             renderer?.upscaler = profile.upscaler
             renderer?.frameGeneration = gtaComparisonBypass ? .off : profile.interpolation
-            renderer?.frameGenerationKeepsGPUAwake = true // Turbo only uses short bursts.
+            renderer?.orbitPerformanceMode = orbitPerformanceMode
+            renderer?.frameGenerationKeepsGPUAwake = orbitPerformanceMode.keepsGPUAwake // Turbo retains its existing short-burst and thermal guards.
             renderer?.frameCounter.enabled = true
             renderer?.turboDiagnosticsEnabled = true
             renderer?.deband = true
             renderer?.sharpness = profile.sharpness
-            renderer?.fineDetails = gtaFineDetails
+            renderer?.setOrbitPictureProfile(orbitPictureProfile)
             renderer?.ambient = false
             renderer?.edr = profile.edr
             renderer?.framePacing = false
@@ -622,11 +694,20 @@ final class StreamSession: ObservableObject {
         renderer?.spatialFillStyle = settings.spatialFillStyle
         renderer?.spatialFillHUD = settings.spatialFill.isGenerated ? settings.spatialFillGeneratedHUD : settings.spatialFillHUD
         renderer?.upscaler = settings.upscaler
+        #if os(iOS)
+        renderer?.frameGeneration = orbitStandardFrameGeneration
+        renderer?.fineDetails = orbitStandardPreset == .details
+        #else
         renderer?.frameGeneration = settings.frameGeneration
+        #endif
         renderer?.frameGenerationKeepsGPUAwake = settings.frameGenerationKeepAwake
         renderer?.frameCounter.enabled = settings.frameCounter
         renderer?.deband = settings.deband
+        #if os(iOS)
+        renderer?.sharpness = orbitStandardPreset == .details ? max(2, settings.sharpness) : settings.sharpness
+        #else
         renderer?.sharpness = settings.sharpness
+        #endif
         renderer?.ambient = settings.ambientBars
         renderer?.edr = settings.edrExpansion
         renderer?.framePacing = settings.framePacing
