@@ -40,21 +40,12 @@ jobs:
           python3 scripts/test-orbit-motion.py
           bash scripts/test-orbit-simple.sh
           bash scripts/test-orbit-performance.sh
+          bash scripts/test-connection-diagnosis.sh
           mkdir -p "$RUNNER_TEMP/orbit-coreml"
           xcrun coremlcompiler compile scripts/orbit-cleanvision-v1.mlmodel "$RUNNER_TEMP/orbit-coreml"
           xcrun coremlcompiler compile scripts/orbit-cleanvision-live.mlmodel "$RUNNER_TEMP/orbit-coreml"
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
-      - name: Prepare pinned Core ML conversion tools
-        run: |
-          python -m venv "$RUNNER_TEMP/orbit-r10-env"
-          "$RUNNER_TEMP/orbit-r10-env/bin/python" -m pip install -r scripts/orbit-neural-requirements.txt
-          echo "ORBIT_R10_PYTHON=$RUNNER_TEMP/orbit-r10-env/bin/python" >> "$GITHUB_ENV"
-
-      - name: Build unsigned iPhone app with verified local ArtCNN models
+      - name: Build unsigned iPhone app
         run: zsh scripts/make-ipa.sh "$RUNNER_TEMP/turbo-ipa"
 
       - name: Verify and name Turbo artifact
@@ -79,16 +70,9 @@ jobs:
               assert info["MinimumOSVersion"] == "18.0", info["MinimumOSVersion"]
               executable = root + info["CFBundleExecutable"]
               assert info["CFBundleDisplayName"] == "ORBIT Play"
-              assert info["CFBundleShortVersionString"] == "0.7.9"
+              assert info["CFBundleShortVersionString"] == "0.7.10"
               paths = archive.namelist()
-              import json
-              model_dir = root + "OrbitNeural/"
-              for name in ("ArtCNN_C4F16", "ArtCNN_C4F16_DS", "ArtCNN_C4F32"):
-                  prefix = model_dir + name + ".mlmodelc/"
-                  assert any(p.startswith(prefix) and not p.endswith("/") for p in paths), prefix
-              manifest = json.loads(archive.read(model_dir + "manifest.json"))
-              assert manifest["version"] == "v1.6.2" and manifest["live_enabled"] is False
-              assert b"MIT License" in archive.read(model_dir + "LICENSE-ArtCNN.txt")
+              assert not any("orbitneural" in path.lower() or "artcnn" in path.lower() for path in paths)
               assert executable in paths
               frameworks = [path for path in paths if path.startswith(root + "Frameworks/")
                             and len(path.removeprefix(root).split("/")) == 3
