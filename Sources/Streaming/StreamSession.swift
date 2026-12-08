@@ -43,6 +43,7 @@ final class StreamSession: ObservableObject {
     var usesGTAAuto: Bool { gameProfile != nil }
     @Published private(set) var gtaControllerOnPhone = false
     @Published private(set) var gtaComparisonBypass = false
+    @Published private(set) var gtaFineDetails = false
     private(set) var gtaThermalTransitionCount = 0
     private var lastGTAThermalState: ProcessInfo.ThermalState?
     private var streamQuality: StreamQuality { gameProfile?.streamQuality ?? settings.quality }
@@ -54,6 +55,12 @@ final class StreamSession: ObservableObject {
         guard usesGTAAuto, value != gtaComparisonBypass else { return }
         gtaComparisonBypass = value
         applySettings()
+    }
+
+    func setGTAFineDetails(_ value: Bool) {
+        guard usesGTAAuto, value != gtaFineDetails else { return }
+        gtaFineDetails = value
+        renderer?.fineDetails = value
     }
 
     var gtaModeLabel: String {
@@ -603,6 +610,7 @@ final class StreamSession: ObservableObject {
             renderer?.turboDiagnosticsEnabled = true
             renderer?.deband = true
             renderer?.sharpness = profile.sharpness
+            renderer?.fineDetails = gtaFineDetails
             renderer?.ambient = false
             renderer?.edr = profile.edr
             renderer?.framePacing = false
