@@ -212,3 +212,47 @@ SWIFT
 } > "$temp/main.swift"
 "${SWIFTC:-swiftc}" "$temp/main.swift" -o "$temp/test-turbo"
 "$temp/test-turbo"
+
+# Exercise the exact scalar helper from the Metal shader on the host. This tests bounds, not GPU speed.
+{
+  cat <<'CPP'
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+
+using std::clamp;
+using std::min;
+static float smoothstep(float low, float high, float value) {
+    float x = clamp((value - low) / (high - low), 0.0f, 1.0f);
+    return x * x * (3.0f - 2.0f * x);
+}
+CPP
+  sed -n '/^\/\/ BEGIN FINE DETAIL POLICY/,/^\/\/ END FINE DETAIL POLICY/p' Sources/Render/Shaders.metal
+  cat <<'CPP'
+int main() {
+    // At GTA's nominal strength, small existing texture gets boosted but quantization noise does not.
+    assert(fine_detail_delta(0.52f, 0.50f, 0.45f, 0.55f, 0.04f) > 0.010f);
+    assert(fine_detail_delta(0.48f, 0.50f, 0.45f, 0.55f, 0.04f) < -0.010f);
+    assert(fine_detail_delta(0.501f, 0.500f, 0.499f, 0.502f, 0.04f) == 0.0f);
+    assert(fine_detail_delta(0.52f, 0.50f, 0.45f, 0.55f, 0.00f) == 0.0f);
+    // Text and bright HUD boundaries cannot sprout halos beyond the local range.
+    assert(fine_detail_delta(0.90f, 0.40f, 0.10f, 0.90f, 0.20f) == 0.0f);
+    assert(fine_detail_delta(0.10f, 0.60f, 0.10f, 0.90f, 0.20f) == 0.0f);
+    for (int lo = 0; lo < 100; lo += 5) {
+        for (int hi = lo; hi <= 100; hi += 5) {
+            for (int y = lo; y <= hi; ++y) {
+                for (int mean = lo; mean <= hi; mean += 3) {
+                    const float l = lo / 100.0f, h = hi / 100.0f, c = y / 100.0f;
+                    const float delta = fine_detail_delta(c, mean / 100.0f, l, h, 0.15f);
+                    assert(std::isfinite(delta) && std::abs(delta) <= 6.0f / 255.0f + 1e-6f);
+                    assert(c + delta >= l - 1e-6f && c + delta <= h + 1e-6f);
+                }
+            }
+        }
+    }
+}
+CPP
+} >"$temp/turbo-fine-detail.cpp"
+"${CXX:-c++}" -std=c++17 -O2 "$temp/turbo-fine-detail.cpp" -o "$temp/turbo-fine-detail"
+"$temp/turbo-fine-detail"
+echo 'Turbo fine details: boost, quantization gate, local range and maximum delta: PASS'
