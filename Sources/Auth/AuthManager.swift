@@ -146,7 +146,11 @@ final class AuthManager: ObservableObject {
         let user = try await XboxAuth.userAuthenticate(msaAccessToken: ut.access_token)
         let gssv = try await XboxAuth.xstsAuthorize(userToken: user.Token, relyingParty: "http://gssv.xboxlive.com/")
         let web = try? await XboxAuth.xstsAuthorize(userToken: user.Token, relyingParty: "http://xboxlive.com")
-        let home = try await XboxAuth.streamToken(gssvToken: gssv.Token, offering: "xhome")
+        // The native cloud client must not require a home-streaming entitlement.
+        var home: XboxAuth.StreamToken?
+        var homeError: Error?
+        do { home = try await XboxAuth.streamToken(gssvToken: gssv.Token, offering: "xhome") }
+        catch { homeError = error; log("Auth", "xHome token unavailable: \(error.localizedDescription)") }
         var cloud: XboxAuth.StreamToken?
         do {
             cloud = try await XboxAuth.streamToken(gssvToken: gssv.Token, offering: "xgpuweb")
@@ -156,11 +160,14 @@ final class AuthManager: ObservableObject {
         }
         // Nothing is published until everything is in hand and the user hasn't signed out meanwhile.
         try checkCurrent(gen)
+        if home == nil && cloud == nil, let homeError { throw homeError }
         webToken = web
         gamertag = web?.gamertag
         xhome = home
         xcloud = cloud
-        log("Auth", "xHome token ok, market \(home.market), regions: \(home.offeringSettings.regions.map { "\($0.name)\($0.isDefault ? "*" : "")" })")
+        if let home {
+            log("Auth", "xHome token ok, market \(home.market), regions: \(home.offeringSettings.regions.map { "\($0.name)\($0.isDefault ? "*" : "")" })")
+        }
         log("Auth", cloud == nil ? "No xCloud token (region or subscription)" : "xCloud token ok")
         canRetry = false
         state = .signedIn
