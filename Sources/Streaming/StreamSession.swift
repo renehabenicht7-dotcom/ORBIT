@@ -118,6 +118,15 @@ final class StreamSession: ObservableObject {
     private var stopped = false
     private var holdsAWDL = false
     private var statsSampler = StatsSampler()
+    private var connectionSamples: [(time: TimeInterval, sample: ConnectionSample)] = []
+    private var failureStage: ConnectionDiagnosis.Stage?
+    private var sawDecodedVideo = false
+
+    func connectionDiagnosis() -> ConnectionDiagnosis {
+        let now = ProcessInfo.processInfo.systemUptime
+        let recent = connectionSamples.filter { now - $0.time <= 12 }.map(\.sample)
+        return ConnectionDiagnosis(stage: failureStage ?? .live, home: target.kind == .home, samples: recent)
+    }
     /// See `StreamPace`; 0 until the stats report a frame rate.
     private var nominalFPS = 0.0
     private var freeze = FreezeDetector()
@@ -484,6 +493,15 @@ final class StreamSession: ObservableObject {
                 self.sampleGTAThermalState()
                 self.holdResolution()
                 var s = self.statsSampler.sample(report)
+                if let sample = s.connectionSample, self.phase == .streaming {
+                    self.sawDecodedVideo = self.sawDecodedVideo || sample.decoded > 0
+                    let now = ProcessInfo.processInfo.systemUptime
+                    self.connectionSamples.removeAll { now - $0.time > 12 }
+                    self.connectionSamples.append((now, sample))
+                } else {
+                    // Do not mix pre-connection stats or discontinuous WebRTC counters.
+                    self.connectionSamples.removeAll(keepingCapacity: true)
+                }
                 self.nominalFPS = StreamPace.nominalFPS(sample: s.fps, previous: self.nominalFPS)
                 // A second without a decoded frame has no decode time; the last one known stays.
                 if let d = s.decodeMs { rtc.feedback.decodeMs = d }
@@ -642,6 +660,14 @@ final class StreamSession: ObservableObject {
     // MARK: Teardown
     private func fail(_ msg: String) {
         guard !phase.isTerminal else { return }
+        if sawDecodedVideo || decodedSize != nil {
+            failureStage = .interrupted
+        } else {
+            switch phase {
+            case .connecting, .streaming: failureStage = .transport
+            default: failureStage = .setup
+            }
+        }
         phase = .failed(msg)
         recorder?.event("failed", ["message": msg])
         teardown()

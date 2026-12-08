@@ -31,6 +31,8 @@ struct StreamStats {
     /// Seconds since a sample last saw a new freeze.
     var sinceFreeze: Double?
 
+    var connectionSample: ConnectionSample?
+
     var freezeIsRecent: Bool { sinceFreeze.map { $0 < 10 } ?? false }
     var freezeLine: String {
         var l = String(format: "Standbilder: %d (%.2f s)", freezeCount, freezeSeconds)
@@ -52,6 +54,7 @@ final class StatsSampler {
     private var lastFreezeTime: Double?
 
     private var activeID: String?
+    private var lastQuality: (drops: Double?, lost: Double?, received: Double?)?
     private var lastInbound: [String: (frames: Double, bytes: Double)] = [:]
 
     private func number(_ value: NSObject?) -> Double? {
@@ -114,6 +117,20 @@ final class StatsSampler {
             let comparable = activeID == id && lastTime > 0 && t > lastTime && bytes >= lastBytes &&
                              dt >= lastDecodeTime && fd >= lastFramesDecoded &&
                              now.freezes >= lastFreeze.freezes && now.seconds >= lastFreeze.seconds
+            let quality = (drops: num(v["framesDropped"]), lost: num(v["packetsLost"]),
+                           received: num(v["packetsReceived"]))
+            if comparable, (0.25...3).contains(t - lastTime), let prior = lastQuality,
+               v["framesDecoded"] != nil {
+                func delta(_ current: Double?, _ previous: Double?) -> Double? {
+                    guard let current, let previous, current >= previous else { return nil }
+                    return current - previous
+                }
+                s.connectionSample = ConnectionSample(seconds: t - lastTime, decoded: fd - lastFramesDecoded,
+                    dropped: delta(quality.drops, prior.drops), lost: delta(quality.lost, prior.lost),
+                    received: delta(quality.received, prior.received),
+                    freezes: Int(now.freezes - lastFreeze.freezes))
+            }
+            lastQuality = quality
             if comparable {
                 s.bitrateMbps = (bytes - lastBytes) * 8 / (t - lastTime) / 1_000_000
                 if fd > lastFramesDecoded {
@@ -139,6 +156,8 @@ final class StatsSampler {
             lastFreeze = now
             s.sinceFreeze = lastFreezeTime.map { t - $0 }
             if let cid = v["codecId"] as? String, let c = all[cid] { s.codec = (c.values["mimeType"] as? String ?? "-").replacingOccurrences(of: "video/", with: "") }
+        } else {
+            lastQuality = nil
         }
         let transports = all.values.filter { $0.type == "transport" }
         let transport = (selected?.value.values["transportId"] as? String).flatMap { all[$0] }
