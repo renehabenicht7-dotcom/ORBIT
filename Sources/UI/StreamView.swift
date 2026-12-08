@@ -743,10 +743,11 @@ struct StreamMenu: View {
                         }
                         #endif
                         if session.usesGTAAuto {
-                            Text("Bildprofil: Ausgewogen")
-                                .font(.caption)
-                                .foregroundStyle(Xbox.secondaryText)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                            XboxChoiceRow(id: "gta-picture-profile", title: "Bildprofil",
+                                          caution: "Feindetails betont Text und feine Strukturen. Wenn Kompressionsrauschen auffällt, wähle Ausgewogen.",
+                                          options: [false, true], label: { $0 ? "Feindetails" : "Ausgewogen" },
+                                          selection: Binding(get: { session.gtaFineDetails },
+                                                             set: { session.setGTAFineDetails($0) }))
                             XboxRow(id: "gta-controller-route", title: passive ? "Controller über App nutzen" : "Controller an Xbox nutzen", action: {
                                 session.setGTAControllerOnPhone(passive)
                                 #if os(iOS)
