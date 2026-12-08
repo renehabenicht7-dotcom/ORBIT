@@ -365,8 +365,8 @@ struct StreamView: View {
         case .active(let display):
             let resolution = display.width.flatMap { w in display.height.map { h in "\(w)×\(h)" } } ?? "Auflösung unbekannt"
             let rate = display.maximumFPS.map { " · bis \($0) Hz laut iOS" } ?? ""
-            return "TV \(resolution)\(rate)"
-        case .waitingForDisplay: return "iPhone · TV nicht erkannt"
+            return "Externe App-Ausgabe · \(resolution)\(rate)"
+        case .waitingForDisplay: return "iPhone · keine externe App-Ausgabe"
         case .disabled: return "iPhone"
         }
         #else
@@ -383,9 +383,9 @@ struct StreamView: View {
             output = "AirPlay-Spiegelung gewählt; Verbindung über iOS nicht geprüft"
         } else if case .active(let display) = externalOutput.status {
             let buffer = display.renderWidth.flatMap { w in display.renderHeight.map { h in "\(w)×\(h)" } } ?? "unbekannt"
-            output = "Renderpuffer: \(buffer); App-Taktziel: \(display.requestedFPS) Hz"
+            output = "Separate externe App-Ansicht aktiv (keine Systemspiegelung). Renderpuffer: \(buffer); App-Taktziel: \(display.requestedFPS) Hz"
         } else {
-            output = "Externer Ausgabemodus nicht aktiv"
+            output = "Keine separate externe App-Ansicht. Systemspiegelung wird nicht geprüft."
         }
         #else
         output = "Externer iPhone-Ausgabemodus nicht aktiv"
@@ -740,13 +740,18 @@ struct StreamMenu: View {
                         }
                         #endif
                         if session.usesGTAAuto {
+                            XboxChoiceRow(id: "gta-compare", title: "Bildmodus",
+                                          options: [true, false],
+                                          label: { $0 ? "Original" : "GTA Turbo (Automatik)" },
+                                          selection: Binding(get: { session.gtaComparisonBypass },
+                                                             set: { session.setGTAComparisonBypass($0) }))
                             XboxRow(id: "gta-controller-route", title: passive ? "Controller über App nutzen" : "Controller an Xbox nutzen", action: {
                                 session.setGTAControllerOnPhone(passive)
                                 #if os(iOS)
                                 touchControls = passive && !GamepadInput.anyConnected
                                 #endif
                             }) { Image(systemName: "gamecontroller").foregroundStyle(Xbox.secondaryText) }
-                            XboxRow(id: "gta-diagnostics", title: gtaDiagnosticsOpen ? "Diagnose ausblenden" : "Diagnose & Vergleich", action: { gtaDiagnosticsOpen.toggle() }) {
+                            XboxRow(id: "gta-diagnostics", title: gtaDiagnosticsOpen ? "Diagnose ausblenden" : "Diagnose", action: { gtaDiagnosticsOpen.toggle() }) {
                                 Image(systemName: "waveform.path").foregroundStyle(Xbox.secondaryText)
                             }
                             if gtaDiagnosticsOpen {
@@ -755,8 +760,6 @@ struct StreamMenu: View {
                                     .foregroundStyle(Xbox.secondaryText)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                 ShareLink(item: gtaReport) { Label("Diagnose teilen", systemImage: "square.and.arrow.up") }
-                                XboxToggleRow(id: "gta-compare", title: "Vergleich ohne Zwischenbilder",
-                                              isOn: Binding(get: { session.gtaComparisonBypass }, set: { session.setGTAComparisonBypass($0) }))
                             }
                         } else {
                             #if os(iOS)
