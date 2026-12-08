@@ -12,7 +12,11 @@ struct SignInView: View {
     var body: some View {
         VStack(spacing: 22) {
             Image(systemName: "gamecontroller.fill").font(.system(size: 60)).foregroundStyle(.white)
+            #if os(iOS)
+            Text("ORBIT Play").font(.largeTitle.bold()).foregroundStyle(.white)
+            #else
             Text("iGreenLight").font(.largeTitle.bold()).foregroundStyle(.white)
+            #endif
             Text(subtitle).foregroundStyle(Xbox.secondaryText).multilineTextAlignment(.center)
 
             switch auth.state {
