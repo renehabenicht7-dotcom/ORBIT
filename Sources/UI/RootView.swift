@@ -906,8 +906,9 @@ private enum OrbitCoreMLLab {
                 do {
                     let config = MLModelConfiguration(); config.computeUnits = units
                     let model = try MLModel(contentsOf: compiled, configuration: config)
-                    for _ in 0..<3 { try checkEnvironment(); _ = try model.prediction(from: provider) }
-                    let output = try values(model.prediction(from: provider), width: width, height: height)
+                    for _ in 0..<3 { try checkEnvironment(); _ = try await model.prediction(from: provider) }
+                    let features = try await model.prediction(from: provider)
+                    let output = try values(features, width: width, height: height)
                     if let reference = baseline {
                         let error = zip(reference, output).map { abs($0.0 - $0.1) }.max() ?? .infinity
                         guard error <= 0.025 else { lines.append("\(name): Abweichung \(error), verworfen"); continue }
@@ -920,7 +921,7 @@ private enum OrbitCoreMLLab {
                     for _ in 0..<20 {
                         try checkEnvironment()
                         let t = ProcessInfo.processInfo.systemUptime
-                        _ = try model.prediction(from: provider)
+                        _ = try await model.prediction(from: provider)
                         times.append((ProcessInfo.processInfo.systemUptime - t) * 1000)
                     }
                     times.sort()
