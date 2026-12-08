@@ -14,6 +14,27 @@ import QuartzCore
 import UIKit
 #endif
 
+// BEGIN TURBO SCALE PROFILES
+enum TurboScaleTestProfile: String, CaseIterable {
+    case reference, adaptive, bilinear
+
+    var label: String {
+        switch self {
+        case .reference: return "Referenz"
+        case .adaptive: return "Leicht bei kleiner Skalierung"
+        case .bilinear: return "Bilinear (Vergleich)"
+        }
+    }
+
+    /// The reference leaves the existing effective scaler alone.
+    func skipsMetalFX(sourceW: Int, sourceH: Int, targetW: Int, targetH: Int) -> Bool {
+        guard self != .reference, sourceW > 0, sourceH > 0, targetW > 0, targetH > 0 else { return false }
+        if self == .bilinear { return true }
+        return max(Double(targetW) / Double(sourceW), Double(targetH) / Double(sourceH)) < 1.25
+    }
+}
+// END TURBO SCALE PROFILES
+
 /// Receives decoded frames from libwebrtc, converts YUV→RGB on the GPU and upscales with MetalFX Spatial.
 ///
 /// Pipeline: CVPixelBuffer (NV12 from VideoToolbox) → CVMetalTexture planes → RGB texture at
@@ -88,6 +109,8 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
         var pictureAnchorY = 0.5
         var chromaUpsampling = true
         var drawOnArrival = true
+        var scaleTestProfile: TurboScaleTestProfile = .reference
+        var scaleTestEpoch: UInt64 = 0
         var effectiveUpscaler: Upscaler { upscaler.capped(by: maxUpscaler) }
     }
 
@@ -163,6 +186,20 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
     var spatialFillStyle: SpatialFillStyle { get { read(\.spatialFillStyle) } set { write(\.spatialFillStyle, newValue) } }
     var spatialFillHUD: Bool { get { read(\.spatialFillHUD) } set { write(\.spatialFillHUD, newValue) } }
     var upscaler: Upscaler { get { read(\.upscaler) } set { write(\.upscaler, newValue) } }
+    private let scaleComparison = ScaleComparisonTiming()
+    var scaleTestProfile: TurboScaleTestProfile { read(\.scaleTestProfile) }
+    var scaleTestReport: String { scaleComparison.summary }
+    func selectScaleTestProfile(_ profile: TurboScaleTestProfile) {
+        lock.lock()
+        if config.scaleTestEpoch > 0 && config.scaleTestProfile == profile { lock.unlock(); return }
+        config.scaleTestProfile = profile
+        config.scaleTestEpoch &+= 1
+        let epoch = config.scaleTestEpoch
+        lock.unlock()
+        scaleComparison.begin(epoch: epoch)
+        log("ScaleTest", "Profile: \(profile.rawValue); new measurement window")
+    }
+
     /// A ceiling on the upscaler (off < metalFX < videoToolbox): what runs is the lower of `upscaler` and this.
     var maxUpscaler: Upscaler { get { read(\.maxUpscaler) } set { write(\.maxUpscaler, newValue) } }
     /// Smooth 8-bit banding in flat gradients (present pass).
@@ -790,7 +827,9 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
         let ambientSource = wantAmbient && ambientPrimed ? ambientTexture : nil
 
         var source: MTLTexture = rgb
-        if upscaler != .off, outW >= rgb.width, outH >= rgb.height, outW * outH > rgb.width * rgb.height, outW <= 16384, outH <= 16384 {
+        let skipMetalFX = config.scaleTestProfile.skipsMetalFX(sourceW: rgb.width, sourceH: rgb.height,
+                                                             targetW: outW, targetH: outH)
+        if !skipMetalFX, upscaler != .off, outW >= rgb.width, outH >= rgb.height, outW * outH > rgb.width * rgb.height, outW <= 16384, outH <= 16384 {
             if let up = upscale(rgb, to: outW, outH, cmd) { source = up; metalFXActive = true } else { metalFXActive = false }
         } else { metalFXActive = false }
         let lobe = Self.sharpenLobe(sharpness: config.sharpness, scale: config.sharpenScale)
@@ -799,6 +838,7 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
         if frame != nil {
             // What ran for this frame, not what was asked for: the ceiling and the fallbacks are already in.
             var parts: [String] = []
+            if config.scaleTestEpoch > 0 { parts.append("test=\(config.scaleTestProfile.rawValue)") }
             if upscaler == .videoToolbox { parts.append(vtActive ? "VT ML \(vtStatus)" : "VT ML: \(vtStatus)") }
             parts.append(metalFXActive ? "MetalFX \(rgb.width)x\(rgb.height)→\(outW)x\(outH)" : "bilinear \(rgb.width)x\(rgb.height)→\(outW)x\(outH)")
             if upscaler != config.upscaler { parts.append("capped at \(upscaler.rawValue)") }
@@ -849,14 +889,18 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
         enc.setFragmentBytes(&params, length: MemoryLayout<PresentParams>.stride, index: 0)
         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         enc.endEncoding()
+        let submittedAt = CACurrentMediaTime()
         if let item {
             // When this frame really reaches the glass, for the pacing numbers and whoever else wants to know
             // (who is told of the console's frames only, not of generated ones).
             let presented = item.generated ? nil : onFramePresented, rtp = item.rtp, arrivedAt = item.at
             let isGenerated = item.generated
-            Self.whenPresented(drawable, cmd) { [pacing, frameCounter, turboDiagnostics, weak self] time in
+            Self.whenPresented(drawable, cmd) { [pacing, frameCounter, turboDiagnostics, scaleComparison, weak self] time in
                 pacing.presented(at: time, drawn: tickTime)
                 turboDiagnostics.presented(at: time, arrived: arrivedAt, generated: isGenerated)
+                if !isGenerated, config.scaleTestEpoch > 0, time >= submittedAt {
+                    scaleComparison.presented(milliseconds: (time - submittedAt) * 1000, epoch: config.scaleTestEpoch)
+                }
                 if time > 0, let self { self.lock.lock(); self.lastShownAt = time; self.lock.unlock() }
                 // Counted only when the display gives the time it showed the frame: none means it never did.
                 #if targetEnvironment(simulator)
@@ -889,8 +933,11 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
             cmd.present(drawable)
         }
         if frame != nil {
-            cmd.addCompletedHandler { [timing] cb in
-                timing.add(gpu: (cb.gpuEndTime - cb.gpuStartTime) * 1000, total: (CACurrentMediaTime() - encodeStart) * 1000, label: label)
+            let measuresOriginal = item?.generated == false && config.scaleTestEpoch > 0
+            cmd.addCompletedHandler { [timing, scaleComparison] cb in
+                let gpu = (cb.gpuEndTime - cb.gpuStartTime) * 1000
+                timing.add(gpu: gpu, total: (CACurrentMediaTime() - encodeStart) * 1000, label: label)
+                if measuresOriginal { scaleComparison.gpu(milliseconds: gpu, epoch: config.scaleTestEpoch) }
             }
         }
         cmd.commit()
@@ -1416,6 +1463,44 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
         #endif
     }
 }
+
+// BEGIN TURBO SCALE COMPARISON TIMING
+/// One active profile window. Reject callbacks from a previous profile after a mid-stream switch.
+final class ScaleComparisonTiming: @unchecked Sendable {
+    private let lock = NSLock()
+    private var epoch: UInt64 = 0
+    private var gpuSamples: [Double] = [], presentSamples: [Double] = []
+    private var renderedSummary = "Messung startet mit der Profilauswahl."
+
+    func begin(epoch newEpoch: UInt64) {
+        lock.lock(); defer { lock.unlock() }
+        guard newEpoch > epoch else { return }
+        epoch = newEpoch; gpuSamples.removeAll(); presentSamples.removeAll()
+        renderedSummary = "Messung läuft …"
+    }
+
+    func gpu(milliseconds: Double, epoch: UInt64) { record(milliseconds, epoch: epoch, forGPU: true) }
+    func presented(milliseconds: Double, epoch: UInt64) { record(milliseconds, epoch: epoch, forGPU: false) }
+
+    private func record(_ ms: Double, epoch sampleEpoch: UInt64, forGPU: Bool) {
+        guard ms.isFinite, ms > 0 else { return }
+        lock.lock(); defer { lock.unlock() }
+        guard sampleEpoch == epoch, epoch > 0 else { return }
+        if forGPU {
+            if gpuSamples.count < 90 { gpuSamples.append(ms) }
+        } else {
+            if presentSamples.count < 90 { presentSamples.append(ms) }
+        }
+        guard gpuSamples.count >= 90, presentSamples.count >= 90 else { return }
+        func p95(_ samples: [Double]) -> Double { samples.sorted()[85] }
+        renderedSummary = String(format: "Originalbilder: GPU %.1f ms · Übergabe bis Anzeige %.1f ms (95 %% der Messwerte)",
+                                 p95(gpuSamples), p95(presentSamples))
+        gpuSamples.removeAll(keepingCapacity: true); presentSamples.removeAll(keepingCapacity: true)
+    }
+
+    var summary: String { lock.lock(); defer { lock.unlock() }; return renderedSummary }
+}
+// END TURBO SCALE COMPARISON TIMING
 
 /// Rolling per-frame render cost: GPU time of the command buffer, and wall time from the start of
 /// encoding (incl. the CPU-side 420f→420v transfer for VT) until the GPU finished.
