@@ -47,6 +47,7 @@
 		4AC0D28CE5C7EF89F9E79C8F /* SignInView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C2413377DE72D013CCFE402B /* SignInView.swift */; };
 		4B3AFEDE29FC281DF7851415 /* GamepadInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = 008870062782A81DC569DA20 /* GamepadInput.swift */; };
 		4C734469C3FD85B7F342896C /* StreamStats.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0EC7221FDCA4ED27A2C5E38F /* StreamStats.swift */; };
+		CA7691C87BA21B49B35581AD /* ConnectionDiagnosis.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7BF1831B6035300C69462EA0 /* ConnectionDiagnosis.swift */; };
 		4F5AF6857C5D29EA1452A9D9 /* DeviceInfo.swift in Sources */ = {isa = PBXBuildFile; fileRef = F8733452502A5EB9AF49C111 /* DeviceInfo.swift */; };
 		522D956C800C45B2E5A676CC /* TouchGamepad.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3A1F36C2109FB0446DC70C15 /* TouchGamepad.swift */; };
 		5293D76E0D7441C380B6093B /* WebRTC in Frameworks */ = {isa = PBXBuildFile; productRef = D5C5BDBB005BF604292C2A7F /* WebRTC */; };
@@ -70,6 +71,7 @@
 		700DAB68BCA900CFE9E6B3A7 /* SpatialFillEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6B34E4E6A33A48AE8DA24E05 /* SpatialFillEngine.swift */; };
 		70244E3DCE423DBE89D33CEF /* ShaderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FCF22C7C16135E50FB5A4D03 /* ShaderTests.swift */; };
 		7115CE3BA608100451DD7112 /* StreamView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 37550535008536BF1AD0A9F7 /* StreamView.swift */; };
+		C1C244CBEB4ECC308586CBCF /* ConnectionDiagnosisView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3087304C3D24E9DFAAEE3AB7 /* ConnectionDiagnosisView.swift */; };
 		713F785EE977483F12BF36B9 /* SpatialFillHUD.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF458825F2D3518FC4E73570 /* SpatialFillHUD.swift */; };
 		7247D775C95CF033E5A5D420 /* SDPSummary.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5C22C32C9DB385B8CA2A0D9E /* SDPSummary.swift */; };
 		7253C2FB6977A46B49BCCB94 /* XboxAuth.swift in Sources */ = {isa = PBXBuildFile; fileRef = D589E1B64BAC9BE45676F849 /* XboxAuth.swift */; };
@@ -125,6 +127,7 @@
 		C622BFA76F93B2E74029B4E9 /* VTSuperResolution.swift in Sources */ = {isa = PBXBuildFile; fileRef = B47849DFBD9276F1F84E07C2 /* VTSuperResolution.swift */; };
 		C68E6AD6836D7A5C62C6CBA9 /* VideoCodecs.swift in Sources */ = {isa = PBXBuildFile; fileRef = E4B85FA7E1ACEE47CCD37D15 /* VideoCodecs.swift */; };
 		C6A49DFDBB8F8F9DF9FFF844 /* StreamView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 37550535008536BF1AD0A9F7 /* StreamView.swift */; };
+		D2D238A1C0BCCA900024A41D /* ConnectionDiagnosisView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3087304C3D24E9DFAAEE3AB7 /* ConnectionDiagnosisView.swift */; };
 		C72C8AEAEF11E5F85B99A19B /* Log.swift in Sources */ = {isa = PBXBuildFile; fileRef = 03ED4B9FBB640CA9E6159FF9 /* Log.swift */; };
 		C75DCA516911FBA83F3E8CA8 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5150C6F54F9B691D7AFBEBA5 /* SettingsView.swift */; };
 		C8A99B864BFAA63D59AB50C1 /* FrameFeedback.swift in Sources */ = {isa = PBXBuildFile; fileRef = F4A97551C820081A567D5C08 /* FrameFeedback.swift */; };
@@ -149,6 +152,7 @@
 		E286DDDDD7B1944044E6C693 /* SpatialFillEngineTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5FF3660C6D1DBCD706461271 /* SpatialFillEngineTests.swift */; };
 		E36019EFA2A9E99220436077 /* FrameGenerationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 007AEE36931BC52C29D0A8DF /* FrameGenerationTests.swift */; };
 		E497FDDAD45EEE05670E4025 /* StreamStats.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0EC7221FDCA4ED27A2C5E38F /* StreamStats.swift */; };
+		536C7C55CEB0CFB868760CCC /* ConnectionDiagnosis.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7BF1831B6035300C69462EA0 /* ConnectionDiagnosis.swift */; };
 		E8405891FCCCE7499BC18A76 /* FrameInspector.swift in Sources */ = {isa = PBXBuildFile; fileRef = D18FE33219AFBC60745DA90E /* FrameInspector.swift */; };
 		E844D403B95F2E3CE6028D41 /* iGreenLightApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9EDCEF4D1493B49AEE542F22 /* iGreenLightApp.swift */; };
 		EA64C0828D11C616B716EF3F /* Platform.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D47142685207F4194FAB963 /* Platform.swift */; };
@@ -220,6 +224,7 @@
 		0D62FC51E17B72CEAB52ABCE /* MouseStick.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MouseStick.swift; sourceTree = "<group>"; };
 		0DA47EE4442A811B6BEFDFAE /* Licenses */ = {isa = PBXFileReference; lastKnownFileType = folder; path = Licenses; sourceTree = SOURCE_ROOT; };
 		0EC7221FDCA4ED27A2C5E38F /* StreamStats.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StreamStats.swift; sourceTree = "<group>"; };
+		7BF1831B6035300C69462EA0 /* ConnectionDiagnosis.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectionDiagnosis.swift; sourceTree = "<group>"; };
 		13EBC4F31577E0D0E8721E4F /* SpatialFillGeneratedSmoothing.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpatialFillGeneratedSmoothing.swift; sourceTree = "<group>"; };
 		156A2BB757B600C6ECD54185 /* FramePacingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FramePacingTests.swift; sourceTree = "<group>"; };
 		217AD6E1F003FE301269578C /* SessionAPI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionAPI.swift; sourceTree = "<group>"; };
@@ -231,6 +236,7 @@
 		3131402ED84A6C958FAEE8E0 /* Channels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Channels.swift; sourceTree = "<group>"; };
 		36A055D2F02AAF8CF57225C6 /* Models */ = {isa = PBXFileReference; lastKnownFileType = folder; path = Models; sourceTree = SOURCE_ROOT; };
 		37550535008536BF1AD0A9F7 /* StreamView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StreamView.swift; sourceTree = "<group>"; };
+		3087304C3D24E9DFAAEE3AB7 /* ConnectionDiagnosisView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectionDiagnosisView.swift; sourceTree = "<group>"; };
 		38C286B96942B31CD2ACCB3A /* MouseStickTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MouseStickTests.swift; sourceTree = "<group>"; };
 		3A1F36C2109FB0446DC70C15 /* TouchGamepad.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TouchGamepad.swift; sourceTree = "<group>"; };
 		3E084365B5E88D1AB466ABC1 /* iGreenLight.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = iGreenLight.entitlements; sourceTree = "<group>"; };
@@ -466,6 +472,7 @@
 				6E4AACEC194CD4ED2BD3A5C0 /* QualityGovernor.swift */,
 				9D64985A4D6C05D3983A0F75 /* StreamSession.swift */,
 				0EC7221FDCA4ED27A2C5E38F /* StreamStats.swift */,
+				7BF1831B6035300C69462EA0 /* ConnectionDiagnosis.swift */,
 				E4B85FA7E1ACEE47CCD37D15 /* VideoCodecs.swift */,
 				A3C1A5AC30532D33BB5E6A29 /* WebRTCClient.swift */,
 			);
@@ -481,6 +488,7 @@
 				5150C6F54F9B691D7AFBEBA5 /* SettingsView.swift */,
 				C2413377DE72D013CCFE402B /* SignInView.swift */,
 				37550535008536BF1AD0A9F7 /* StreamView.swift */,
+				3087304C3D24E9DFAAEE3AB7 /* ConnectionDiagnosisView.swift */,
 				AEDF1C388561290CC162C080 /* XboxTheme.swift */,
 			);
 			path = UI;
@@ -841,7 +849,9 @@
 				A61513CBC727D476880EB433 /* StatsExtractor.swift in Sources */,
 				A3B15063BD557E9E4E0878B3 /* StreamSession.swift in Sources */,
 				E497FDDAD45EEE05670E4025 /* StreamStats.swift in Sources */,
+				536C7C55CEB0CFB868760CCC /* ConnectionDiagnosis.swift in Sources */,
 				C6A49DFDBB8F8F9DF9FFF844 /* StreamView.swift in Sources */,
+				D2D238A1C0BCCA900024A41D /* ConnectionDiagnosisView.swift in Sources */,
 				758394550270BAA7CD0C65E4 /* TouchGamepad.swift in Sources */,
 				C622BFA76F93B2E74029B4E9 /* VTSuperResolution.swift in Sources */,
 				CA3114D95747735123061FFA /* VideoCodecs.swift in Sources */,
@@ -917,7 +927,9 @@
 				2AF82ABC9A1CD44F142A8BEA /* StatsExtractor.swift in Sources */,
 				67A6C4FDDCB7BFB10424FE62 /* StreamSession.swift in Sources */,
 				4C734469C3FD85B7F342896C /* StreamStats.swift in Sources */,
+				CA7691C87BA21B49B35581AD /* ConnectionDiagnosis.swift in Sources */,
 				7115CE3BA608100451DD7112 /* StreamView.swift in Sources */,
+				C1C244CBEB4ECC308586CBCF /* ConnectionDiagnosisView.swift in Sources */,
 				522D956C800C45B2E5A676CC /* TouchGamepad.swift in Sources */,
 				A1B3B260603921A3BEA84B5B /* VTSuperResolution.swift in Sources */,
 				C68E6AD6836D7A5C62C6CBA9 /* VideoCodecs.swift in Sources */,
