@@ -11,6 +11,7 @@ import Darwin
 import UIKit
 import ImageIO
 import UniformTypeIdentifiers
+import UIKit
 #endif
 
 enum HomeTab: String, CaseIterable {
@@ -146,7 +147,7 @@ private struct OrbitDashboard: View {
         var title: String {
             switch self {
             case .home: "Start"
-            case .providers: "Anbieter"
+            case .providers: "Bibliothek"
             case .cloud: "Xbox Cloud Gaming"
             case .console: "Meine Xbox"
             case .settings: "Einstellungen"
@@ -168,6 +169,7 @@ private struct OrbitDashboard: View {
     @State private var page: Page = Self.initialPage
     private static let initialPage: Page = {
         #if DEBUG
+        if CommandLine.arguments.contains("--orbit-preview-settings") { return .settings }
         if CommandLine.arguments.contains("--orbit-preview-providers") { return .providers }
         #endif
         return .home
@@ -217,6 +219,7 @@ private struct OrbitDashboard: View {
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                primaryNavigation
                 PadHints(hints: page == .home ? [(.a, "Öffnen")] : [(.a, "Öffnen"), (.b, "Zurück")])
             }
             .padScope("orbit-\(page.rawValue)", onBack: page == .home ? nil : { back() })
@@ -245,14 +248,15 @@ private struct OrbitDashboard: View {
         switch page {
         case .cloud, .console: go(providerReturn)
         case .providers, .settings: go(.home)
-        case .hardware, .advanced: go(.settings)
+        case .hardware: go(.settings)
+        case .advanced: go(.hardware)
         case .home: break
         }
     }
 
     private var header: some View {
         HStack(spacing: 10) {
-            if page != .home {
+            if page != .home && page != .providers && page != .settings {
                 orbitButton("orbit-back", priority: -1, corner: 12, action: back) {
                     Image(systemName: "chevron.left").font(.headline)
                         .frame(width: 44, height: 44)
@@ -260,36 +264,52 @@ private struct OrbitDashboard: View {
                 }
                 .accessibilityLabel("Zurück")
             }
-            ZStack {
-                RoundedRectangle(cornerRadius: 12).fill(accent.opacity(0.13))
-                Ellipse().stroke(accent.opacity(0.85), lineWidth: 1.5)
-                    .frame(width: 25, height: 14).rotationEffect(.degrees(-28))
-                RoundedRectangle(cornerRadius: 2).stroke(accent, lineWidth: 1.5).frame(width: 16, height: 11)
-            }
-            .frame(width: 41, height: 41).accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("ORBIT Play").font(.system(.headline, design: .rounded, weight: .heavy))
-                    .accessibilityAddTraits(.isHeader)
-                Text(page.title).font(.caption2.weight(.semibold))
-                    .foregroundStyle(muted)
+            Text("ORBIT").font(.system(.title3, design: .rounded, weight: .heavy))
+                .tracking(3).accessibilityAddTraits(.isHeader)
+            if page != .home {
+                Text(page.title).font(.subheadline).foregroundStyle(muted)
             }
             Spacer(minLength: 4)
             if nav.padConnected {
                 Image(systemName: "gamecontroller.fill").foregroundStyle(accent)
-                    .padding(9).background(accent.opacity(0.10), in: Capsule())
                     .accessibilityLabel("Controller verbunden")
-            }
-            if page == .home {
-                orbitButton("orbit-settings", priority: -2, corner: 12) { go(.settings) } label: {
-                    Image(systemName: "gearshape").font(.headline)
-                        .frame(width: 44, height: 44)
-                        .background(panel, in: RoundedRectangle(cornerRadius: 12))
-                }
-                .accessibilityLabel("Einstellungen")
             }
         }
         .foregroundStyle(.white)
-        .padding(.horizontal, 22).padding(.vertical, 6)
+        .padding(.horizontal, 22).frame(minHeight: 44)
+    }
+
+    private var activeTab: Page {
+        switch page {
+        case .cloud, .console: providerReturn
+        case .hardware, .advanced: .settings
+        default: page
+        }
+    }
+
+    private var primaryNavigation: some View {
+        HStack(spacing: 8) {
+            tabButton(.home, symbol: "house")
+            tabButton(.providers, symbol: "books.vertical")
+            tabButton(.settings, symbol: "gearshape")
+        }
+        .padding(.horizontal, 22).padding(.vertical, 4)
+    }
+
+    private func tabButton(_ tab: Page, symbol: String) -> some View {
+        let selected = activeTab == tab
+        return orbitButton("orbit-tab-\(tab.rawValue)", priority: -5, corner: 12) { go(tab) } label: {
+            ViewThatFits(in: .horizontal) {
+                Label(tab.title, systemImage: symbol)
+                Text(tab.title)
+            }
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(selected ? accent : muted)
+            .padding(.horizontal, 5)
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .background(selected ? accent.opacity(0.13) : panel, in: RoundedRectangle(cornerRadius: 12))
+        }
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private func orbitButton<Label: View>(_ id: String, priority: Int = 0, corner: CGFloat,
@@ -320,10 +340,8 @@ private struct OrbitDashboard: View {
                     hero(compact: wide)
                     if wide {
                         HStack(spacing: 10) { shortcuts }
-                        HStack(spacing: 10) { quickControls }
                     } else {
                         VStack(spacing: 9) { shortcuts }
-                        VStack(spacing: 9) { quickControls }
                     }
                 }
                 .padding(.horizontal, 22).padding(.vertical, 8)
@@ -332,11 +350,7 @@ private struct OrbitDashboard: View {
     }
 
     private func hero(compact: Bool) -> some View {
-        let last = recent
-        let title = last == nil ? "Anbieter wählen" : "Weiter spielen"
-        return orbitButton("orbit-hero", priority: 10, corner: 19) {
-            if let last { startStream(last) } else { go(.providers) }
-        } label: {
+        orbitButton("orbit-hero", priority: 10, corner: 19) { go(.console) } label: {
             ZStack(alignment: .trailing) {
                 RoundedRectangle(cornerRadius: 19).fill(
                     LinearGradient(colors: [Color(red: 0.075, green: 0.15, blue: 0.175),
@@ -348,23 +362,23 @@ private struct OrbitDashboard: View {
                     .clipped().accessibilityHidden(true)
                 HStack(spacing: 14) {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text(last == nil ? "CLOUD + REMOTE PLAY" : "ZULETZT GESTARTET")
+                        Text("DEINE KONSOLE")
                             .font(.caption2.weight(.heavy)).tracking(1.7).foregroundStyle(accent)
-                        Text(title)
+                        Text("Bereit zum Spielen?")
                             .font(.system(compact ? .largeTitle : .title, design: .rounded, weight: .heavy))
                             .foregroundStyle(.white)
-                        Text(last?.name ?? "Spiele auch ohne eigene Xbox.")
-                            .font(.subheadline).foregroundStyle(muted).lineLimit(2)
+                        Text("Verbinde dich mit deiner Xbox")
+                            .font(.subheadline).foregroundStyle(muted)
+                        Label("Spielen", systemImage: "play.fill")
+                            .font(.subheadline.weight(.bold)).foregroundStyle(graphite)
+                            .padding(.horizontal, 13).padding(.vertical, 7)
+                            .background(accent, in: Capsule())
                     }
                     Spacer(minLength: 4)
-                    Image(systemName: last == nil ? "arrow.right" : "play.fill")
-                        .font(.system(size: 17, weight: .bold)).foregroundStyle(graphite)
-                        .frame(width: 42, height: 42).background(accent, in: Circle())
-                        .accessibilityHidden(true)
                 }
-                .padding(.horizontal, 18).padding(.vertical, 13)
+                .padding(.horizontal, 18).padding(.vertical, 12)
             }
-            .frame(maxWidth: .infinity, minHeight: compact ? 116 : 144, alignment: .leading)
+            .frame(maxWidth: .infinity, minHeight: compact ? 129 : 154, alignment: .leading)
             .clipShape(RoundedRectangle(cornerRadius: 19))
         }
         .accessibilityElement(children: .combine)
@@ -385,46 +399,8 @@ private struct OrbitDashboard: View {
     }
 
     @ViewBuilder private var shortcuts: some View {
-        shortcut("orbit-quick-cloud", "Xbox Cloud Gaming", "Keine Xbox nötig", "cloud.fill") { go(.cloud) }
         shortcut("orbit-quick-home", "Meine Xbox", "Remote Play", "tv") { go(.console) }
-        shortcut("orbit-quick-all", "Alle Anbieter", "Cloud & Remote Play", "square.grid.2x2") { go(.providers) }
-    }
-
-    @ViewBuilder private var quickControls: some View {
-        quickControl("orbit-start-output", "Bildausgabe", outputName, "display") {
-            let modes = StreamVideoOutput.allCases
-            if let i = modes.firstIndex(of: videoOutput) { videoOutput = modes[(i + 1) % modes.count] }
-        }
-        quickControl("orbit-start-preset", "Spielprofil · Meine Xbox", orbitGamePreset.label, "slider.horizontal.3") {
-            let presets = OrbitGamePreset.allCases
-            if let i = presets.firstIndex(of: orbitGamePreset) { orbitGamePreset = presets[(i + 1) % presets.count] }
-        }
-    }
-
-    private var outputName: String {
-        switch videoOutput {
-        case .automatic: "Auto"
-        case .hdmi: "HDMI"
-        case .airPlay: "AirPlay"
-        }
-    }
-
-    private func quickControl(_ id: String, _ title: String, _ value: String, _ icon: String,
-                              action: @escaping () -> Void) -> some View {
-        orbitButton(id, corner: 12, action: action) {
-            HStack(spacing: 8) {
-                Image(systemName: icon).foregroundStyle(accent)
-                Text(title).font(.caption.weight(.medium)).foregroundStyle(muted)
-                Spacer(minLength: 2)
-                Text(value).font(.caption.weight(.bold)).foregroundStyle(.white)
-                Image(systemName: "arrow.clockwise").font(.caption2).foregroundStyle(accent)
-            }
-            .padding(.horizontal, 11).padding(.vertical, 6)
-            .frame(maxWidth: .infinity, minHeight: 44)
-            .background(panel.opacity(0.70), in: RoundedRectangle(cornerRadius: 12))
-        }
-        .accessibilityLabel(title).accessibilityValue(value)
-        .accessibilityHint("Wechselt zur nächsten Option")
+        shortcut("orbit-quick-cloud", "Cloud Gaming", "Spiele entdecken", "cloud.fill") { go(.cloud) }
     }
 
     private func shortcut(_ id: String, _ title: String, _ detail: String, _ icon: String,
@@ -455,10 +431,12 @@ private struct OrbitDashboard: View {
             PadScrollView {
                 VStack(alignment: .leading, spacing: 13) {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("SPIELEN").font(.caption2.weight(.heavy)).tracking(2.2).foregroundStyle(accent)
                         Text("Wähle deinen Anbieter")
                             .font(.system(.title, design: .rounded, weight: .heavy)).foregroundStyle(.white)
                             .accessibilityAddTraits(.isHeader)
+                    }
+                    if let last = recent {
+                        shortcut("orbit-recent", "Weiter spielen", last.name, "play.fill") { startStream(last) }
                     }
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: count), spacing: 12) {
                         providerCard("orbit-provider-cloud", "Xbox Cloud Gaming", "Spielt in der App",
@@ -509,36 +487,8 @@ private struct OrbitDashboard: View {
     }
 
     private var consolePage: some View {
-        VStack(spacing: 4) {
-            HStack(spacing: 8) {
-                Text("Bildausgabe").font(.caption.weight(.medium)).foregroundStyle(.secondary)
-                Spacer(minLength: 4)
-                ForEach(StreamVideoOutput.allCases, id: \.self) { output in
-                    PadButton(id: "orbit-output-\(output.rawValue)", corner: 10, scale: 1) {
-                        videoOutput = output
-                    } label: { focused in
-                        Text(output == .automatic ? "Auto" : output == .hdmi ? "HDMI" : "AirPlay")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(videoOutput == output ? .black : .white)
-                            .padding(.horizontal, 12).frame(minHeight: 44)
-                            .background(videoOutput == output ? accent : panel, in: RoundedRectangle(cornerRadius: 10))
-                    }
-                    .accessibilityLabel(output.label)
-                }
-            }
-            .padding(.horizontal, 22)
-            if videoOutput == .hdmi {
-                Text("USB-C-HDMI verbinden. Controller bleibt am iPhone oder an der Xbox.")
-                    .font(.caption2).foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 22)
-            }
-            XboxChoiceRow(id: "orbit-console-preset", title: "Spielprofil",
-                          options: OrbitGamePreset.allCases, label: \.label, selection: $orbitGamePreset)
-                .padding(.horizontal, 22)
-            accountGate { ConsoleListView() }
-        }
+        accountGate { ConsoleListView() }
     }
-
 
     private var advancedSettingsPage: some View {
         VStack(spacing: 8) {
@@ -553,22 +503,68 @@ private struct OrbitDashboard: View {
     private var labSettingsPage: some View {
         PadScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                Text("Einfach spielen").font(.title2.bold()).foregroundStyle(.white)
-                XboxChoiceRow(id: "orbit-default-preset", title: "Spielprofil", detail: "Für den nächsten Xbox-Remote-Play-Start",
-                              options: OrbitGamePreset.allCases, label: \.label, selection: $orbitGamePreset)
-                Text(orbitGamePreset == .direct ? "Originalbilder ohne Zwischenbildberechnung." : orbitGamePreset == .details ? "Adaptive Schärfung mit automatischen Zwischenbildern." : "Automatische Zwischenbilder, ausgewogene Bildkorrektur.")
-                    .font(.caption).foregroundStyle(.secondary)
-                XboxChoiceRow(id: "orbit-default-output", title: "Bildausgabe",
-                              options: StreamVideoOutput.allCases, label: \.label, selection: $videoOutput)
-                shortcut("orbit-advanced-settings", "Erweitert", "Klassische Streaming-Optionen", "slider.horizontal.3") { go(.advanced) }
-                shortcut("orbit-hardware-lab", "Hardware-Labor", "ML, Metal 4 und Xbox Link testen", "cpu") { go(.hardware) }
-                shortcut("orbit-reset-simple", "Standard wiederherstellen", "Ausgewogen · Auto-Ausgabe · Standard-Netzwerk · Automatisch", "arrow.counterclockwise") {
-                    orbitGamePreset = .balanced
-                    orbitPerformanceMode = .defaultMode
-                    videoOutput = .automatic
-                    orbitLinkProfile = .standard
+                selectionGroup(
+                    "Spielprofil", id: "profile", options: [.direct, .balanced, .details],
+                    title: { (preset: OrbitGamePreset) in preset.label },
+                    selection: $orbitGamePreset
+                )
+                Text(presetHint).font(.caption).foregroundStyle(muted)
+                selectionGroup(
+                    "Bildausgabe", id: "output", options: StreamVideoOutput.allCases,
+                    title: { output in
+                        switch output {
+                        case .automatic: "Auto"
+                        case .hdmi: "HDMI"
+                        case .airPlay: "AirPlay"
+                        }
+                    },
+                    selection: $videoOutput
+                )
+                orbitButton("orbit-advanced-settings", priority: -2, corner: 11) { go(.hardware) } label: {
+                    HStack(spacing: 8) {
+                        Label("Erweitert", systemImage: "slider.horizontal.3")
+                        Spacer(minLength: 0)
+                        Image(systemName: "chevron.right").accessibilityHidden(true)
+                    }
+                    .font(.subheadline)
+                    .foregroundStyle(muted)
+                    .padding(.horizontal, 11)
+                    .frame(minHeight: 44)
                 }
-            }.padding(.horizontal, 22).padding(.vertical, 12)
+            }.padding(.horizontal, 22).padding(.vertical, 8)
+        }
+    }
+
+    private var presetHint: String {
+        switch orbitGamePreset {
+        case .direct: "Originalbilder ohne Zwischenbildberechnung."
+        case .balanced: "Flüssiges Spielen mit automatischer Optimierung."
+        case .details: "Feine Strukturen und Schrift werden leicht betont."
+        }
+    }
+
+    private func selectionGroup<Value: Hashable>(
+        _ heading: String, id: String, options: [Value], title: @escaping (Value) -> String,
+        selection: Binding<Value>
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(heading).font(.headline).foregroundStyle(.white).accessibilityAddTraits(.isHeader)
+            HStack(spacing: 7) {
+                ForEach(Array(options.enumerated()), id: \.offset) { index, option in
+                    let selected = selection.wrappedValue == option
+                    orbitButton("orbit-option-\(id)-\(index)", priority: selected ? 1 : 0, corner: 11) {
+                        selection.wrappedValue = option
+                    } label: {
+                        Text(title(option))
+                            .font(.subheadline.weight(.semibold)).foregroundStyle(selected ? accent : .white)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 3).padding(.vertical, 4)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .background(selected ? accent.opacity(0.15) : panel, in: RoundedRectangle(cornerRadius: 11))
+                    }
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
         }
     }
 
@@ -584,6 +580,7 @@ private struct OrbitDashboard: View {
                         labWorker?.cancel(); neuralWorker?.cancel()
                     }
                 } else {
+                    shortcut("orbit-classic-advanced", "Weitere Einstellungen", "Klassische Streaming-Optionen", "gearshape") { go(.advanced) }
                     shortcut("orbit-coreml-lab", "CleanVision · 128 × 128", "CPU / CPU+ANE / CPU+GPU / Alle", "brain.head.profile") { startCoreMLLab() }
                     shortcut("orbit-coreml-live-lab", "CleanVision · 640 × 360", "Live-Modell · echte Inferenzgröße", "waveform.path") { startCoreMLLab(live: true) }
                     Text("ORBIT Neural Hub R10").font(.headline).foregroundStyle(.white)

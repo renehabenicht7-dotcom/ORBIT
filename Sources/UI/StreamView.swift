@@ -645,10 +645,8 @@ struct StreamMenu: View {
     @Binding var showStats: Bool
     let gtaReport: String
     let openConnectionHelp: () -> Void
-    @State private var gtaDiagnosticsOpen = false
-    @State private var scaleTestProfile: TurboScaleTestProfile = .automatic
     #if os(iOS)
-    @State private var advancedControls = false
+    @State private var showQuickHelp = false
     @Binding var touchControls: Bool
     @AppStorage("turbo.videoOutput") private var videoOutput: StreamVideoOutput = .automatic
     #endif
@@ -720,6 +718,76 @@ struct StreamMenu: View {
         XboxRow(id: "menu-keyframe", title: "Neues Vollbild anfordern", action: { session.requestKeyframe() }) { Image(systemName: "arrow.clockwise").foregroundStyle(Xbox.secondaryText) }
     }
 
+    private var connectionHelpRow: some View {
+        XboxRow(id: "menu-connection-check", title: "Verbindung prüfen", action: {
+            isOpen = false
+            openConnectionHelp()
+        }) {
+            Image(systemName: "waveform.path").foregroundStyle(Xbox.secondaryText)
+        }
+    }
+
+    #if os(iOS)
+    private var currentPreset: OrbitGamePreset {
+        session.usesGTAAuto ? OrbitGamePreset.saved : session.orbitStandardPreset
+    }
+
+    private func selectPreset(_ preset: OrbitGamePreset) {
+        if session.usesGTAAuto { session.selectOrbitGamePreset(preset) }
+        else { session.selectOrbitStandardPreset(preset) }
+    }
+
+    private var interpolation: Binding<Bool> {
+        Binding(get: { session.usesGTAAuto ? !session.gtaComparisonBypass : session.orbitStandardInterpolation },
+                set: { enabled in
+                    guard currentPreset != .direct else { return }
+                    if session.usesGTAAuto { session.setGTAComparisonBypass(!enabled) }
+                    else { session.setOrbitStandardInterpolation(enabled) }
+                })
+    }
+
+    @ViewBuilder private var handheldOptions: some View {
+        XboxChoiceRow(id: "orbit-stream-preset", title: "Spielprofil",
+                      options: [OrbitGamePreset.direct, .balanced, .details], label: \.label,
+                      selection: Binding(get: { currentPreset }, set: selectPreset))
+        if currentPreset != .direct {
+            XboxToggleRow(id: "orbit-stream-interpolation", title: "Zwischenbilder", detail: "Nur für diese Sitzung",
+                          isOn: interpolation)
+        }
+        XboxChoiceRow(id: "orbit-stream-output", title: "Bildausgabe",
+                      options: StreamVideoOutput.allCases, label: \.label, selection: $videoOutput)
+        if videoOutput == .airPlay {
+            Text("Im Kontrollzentrum „Bildschirmsynchronisierung“ wählen.").font(.caption)
+                .foregroundStyle(Xbox.secondaryText).frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 12)
+        }
+        XboxRow(id: "orbit-stream-help", title: "Hilfe", action: { showQuickHelp.toggle() }) {
+            Image(systemName: showQuickHelp ? "chevron.up" : "chevron.down").foregroundStyle(Xbox.secondaryText)
+        }
+        if showQuickHelp {
+            if session.phase == .streaming {
+                connectionHelpRow
+                if session.usesGTAAuto, let renderer = session.renderer {
+                    XboxRow(id: "orbit-motion-capture", title: "Bildprobe fürs Hardware-Labor", action: {
+                        OrbitMotionCapture.shared.arm(owner: ObjectIdentifier(renderer))
+                        isOpen = false
+                    }) { Image(systemName: "camera").foregroundStyle(Xbox.secondaryText) }
+                }
+            }
+            if session.target.kind == .home {
+                if session.usesGTAAuto {
+                    XboxRow(id: "orbit-stream-controller", title: passive ? "Controller über App nutzen" : "Controller direkt an Xbox", action: {
+                        session.setGTAControllerOnPhone(passive)
+                        touchControls = passive && !GamepadInput.anyConnected
+                    }) { Image(systemName: "gamecontroller").foregroundStyle(Xbox.secondaryText) }
+                } else {
+                    XboxToggleRow(id: "orbit-stream-controller", title: "Controller direkt an Xbox", isOn: $settings.controllerOnConsole)
+                }
+            }
+        }
+    }
+    #endif
+
     var body: some View {
         ZStack(alignment: .trailing) {
             Color.black.opacity(0.35).ignoresSafeArea().onTapGesture { isOpen = false }
@@ -744,138 +812,17 @@ struct StreamMenu: View {
                 PadScrollView {
                     VStack(spacing: 6) {
                         #if os(iOS)
-                        XboxChoiceRow(id: "menu-external-video", title: "Bildausgabe",
-                                      options: StreamVideoOutput.allCases, label: \.label, selection: $videoOutput)
-                        #endif
+                        handheldOptions
+                        #else
                         if session.usesGTAAuto {
-                            XboxChoiceRow<OrbitGamePreset?>(id: "gta-game-preset", title: "Spielprofil",
-                                          options: OrbitGamePreset.allCases.map { Optional.some($0) },
-                                          label: { $0?.label ?? "Individuell" },
-                                          selection: Binding(get: { session.orbitGamePreset },
-                                                             set: { if let p = $0 { session.selectOrbitGamePreset(p) } }))
-                            XboxChoiceRow(id: "gta-compare", title: "Zwischenbilder",
-                                          options: [false, true], label: { $0 ? "Aus" : "Ein (Auto)" },
-                                          selection: Binding(get: { session.gtaComparisonBypass },
-                                                             set: { session.setGTAComparisonBypass($0) }))
-                            XboxRow(id: "gta-diagnostics", title: gtaDiagnosticsOpen ? "Erweitert ausblenden" : "Erweitert", action: { gtaDiagnosticsOpen.toggle() }) {
-                                Image(systemName: "waveform.path").foregroundStyle(Xbox.secondaryText)
-                            }
-                            if gtaDiagnosticsOpen {
-#if os(iOS)
-                                XboxToggleRow(id: "orbit-neural-live", title: "ArtCNN im Live-Stream",
-                                              detail: "Aus · noch nicht freigegeben. Lokale Modelle im Hardware-Labor testen.",
-                                              disabled: true, isOn: .constant(false))
-                        if videoOutput == .airPlay {
-                            Text("AirPlay-Empfänger am Fire TV öffnen. Dann am iPhone unter „Bildschirmsynchronisierung“ auswählen. HDMI-Kabel ggf. trennen.")
-                                .font(.caption)
-                                .foregroundStyle(Xbox.secondaryText)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                            XboxChoiceRow<OrbitGamePreset>(id: "orbit-mac-profile", title: "Spielprofil",
+                                          options: [.direct, .balanced, .details], label: \.label,
+                                          selection: Binding(get: { session.orbitGamePreset ?? OrbitGamePreset.saved },
+                                                             set: { session.selectOrbitGamePreset($0) }))
                         }
-#endif
-                        if session.phase == .streaming {
-                            XboxRow(id: "menu-connection-check", title: "Verbindung prüfen", action: {
-                                isOpen = false
-                                openConnectionHelp()
-                            }) { Image(systemName: "waveform.path").foregroundStyle(Xbox.secondaryText) }
-                        }
-                            XboxRow(id: "gta-controller-route", title: passive ? "Controller über App nutzen" : "Controller an Xbox nutzen", action: {
-                                session.setGTAControllerOnPhone(passive)
-                                #if os(iOS)
-                                touchControls = passive && !GamepadInput.anyConnected
-                                #endif
-                            }) { Image(systemName: "gamecontroller").foregroundStyle(Xbox.secondaryText) }
-
-                                XboxChoiceRow(id: "gta-performance-mode", title: "Hardware-Leistung",
-                                              options: OrbitPerformanceMode.allCases, label: \.label,
-                                              selection: Binding(get: { session.orbitPerformanceMode },
-                                                                 set: { session.selectOrbitPerformanceMode($0) }))
-                                #if os(iOS)
-                                if session.phase == .streaming, let renderer = session.renderer {
-                                    XboxRow(id: "orbit-motion-capture", title: "Bewegungsprobe aufnehmen", action: {
-                                        OrbitMotionCapture.shared.arm(owner: ObjectIdentifier(renderer))
-                                    }) { Image(systemName: "camera").foregroundStyle(Xbox.secondaryText) }
-                                    Text(OrbitMotionCapture.shared.status()).font(.caption2).foregroundStyle(Xbox.secondaryText)
-                                    Text("Zwei Originalbilder im RAM, max. 10 Minuten. Danach Stream beenden und Hardware-Labor öffnen.")
-                                        .font(.caption2).foregroundStyle(Xbox.secondaryText)
-                                }
-                                #endif
-                                Text("Xbox Link · \(session.orbitLinkProfile.label)")
-                                    .font(.subheadline.weight(.semibold))
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                Text(session.orbitLinkReport)
-                                    .font(.caption.monospaced()).foregroundStyle(Xbox.secondaryText)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                ShareLink(item: session.orbitLinkProfile.label + "\n" + session.orbitLinkReport) {
-                                    Label("Xbox-Link-Messung teilen", systemImage: "square.and.arrow.up")
-                                }
-                                XboxRow(id: "orbit-calibration-save", title: session.orbitCalibrationSaved ? "Messung gespeichert" : "Netzwerkmessung speichern", action: { session.saveOrbitCalibration() }) {
-                                    Image(systemName: session.orbitCalibrationSaved ? "checkmark.circle" : "square.and.arrow.down").foregroundStyle(Xbox.secondaryText)
-                                }
-                                Text(session.orbitCalibrationStatus).font(.caption2).foregroundStyle(Xbox.secondaryText)
-                                Text("Transporttests unter Einstellungen → Hardware-Labor ändern. Wirksam beim nächsten Streamstart.")
-                                    .font(.caption2).foregroundStyle(Xbox.secondaryText)
-                                XboxChoiceRow(id: "gta-picture-profile", title: "Bildfilter (Test)",
-                                              caution: "CleanVision benötigt Originalbilder ohne Zwischenbilder. ML pausiert bei Last. Tests ändern die Stream-Auflösung nicht.",
-                                              options: OrbitPictureProfile.availableProfiles, label: \.label,
-                                              selection: Binding(get: { session.orbitPictureProfile },
-                                                                 set: { session.setOrbitPictureProfile($0) }))
-                                if let renderer = session.renderer {
-                                    XboxChoiceRow(id: "gta-scale-test", title: "Skalierungstest",
-                                                  options: TurboScaleTestProfile.allCases, label: \.label,
-                                                  selection: Binding(get: { scaleTestProfile }, set: {
-                                                      scaleTestProfile = $0
-                                                      renderer.selectScaleTestProfile($0)
-                                                  }))
-                                    Text("Nur die Bildskalierung ändert sich. Der Stream bleibt verbunden; die Auswahl gilt bis zum Ende der Sitzung.")
-                                        .font(.caption)
-                                        .foregroundStyle(Xbox.secondaryText)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .onAppear {
-                                            scaleTestProfile = renderer.scaleTestProfile
-                                            renderer.selectScaleTestProfile(scaleTestProfile)
-                                        }
-                                }
-                                Text(gtaReport)
-                                    .font(.caption.monospaced())
-                                    .foregroundStyle(Xbox.secondaryText)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                ShareLink(item: gtaReport) { Label("Diagnose teilen", systemImage: "square.and.arrow.up") }
-                            }
-                        } else {
-                            #if os(iOS)
-                            XboxChoiceRow(id: "orbit-standard-profile", title: "Spielprofil",
-                                          options: OrbitGamePreset.allCases, label: \.label,
-                                          selection: Binding(get: { session.orbitStandardPreset },
-                                                             set: { session.selectOrbitStandardPreset($0) }))
-                            XboxChoiceRow(id: "orbit-standard-interpolation", title: "Zwischenbilder",
-                                          options: [false, true], label: { $0 ? "Ein (Auto)" : "Aus" },
-                                          selection: Binding(get: { session.orbitStandardInterpolation },
-                                                             set: { session.setOrbitStandardInterpolation($0) }))
-                            XboxRow(id: "menu-advanced", title: advancedControls ? "Erweitert ausblenden" : "Erweitert", action: { advancedControls.toggle() }) {
-                                Image(systemName: advancedControls ? "chevron.up" : "chevron.down").foregroundStyle(Xbox.secondaryText)
-                            }
-                            if advancedControls {
-                                XboxToggleRow(id: "orbit-neural-live", title: "ArtCNN im Live-Stream",
-                                              detail: "Aus · noch nicht freigegeben. Lokale Modelle im Hardware-Labor testen.",
-                                              disabled: true, isOn: .constant(false))
-                        if videoOutput == .airPlay {
-                            Text("AirPlay-Empfänger am Fire TV öffnen. Dann am iPhone unter „Bildschirmsynchronisierung“ auswählen. HDMI-Kabel ggf. trennen.")
-                                .font(.caption)
-                                .foregroundStyle(Xbox.secondaryText)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        if session.phase == .streaming {
-                            XboxRow(id: "menu-connection-check", title: "Verbindung prüfen", action: {
-                                isOpen = false
-                                openConnectionHelp()
-                            }) { Image(systemName: "waveform.path").foregroundStyle(Xbox.secondaryText) }
-                        }
-                                manualOptions
-                            }
-                            #else
-                            manualOptions
-                            #endif
-                        }
+                        if session.phase == .streaming { connectionHelpRow }
+                        manualOptions
+                        #endif
                         XboxRow(id: "menu-disconnect", title: "Verbindung trennen", action: { session.stop(); dismiss() }) { Image(systemName: "xmark.circle").foregroundStyle(Color(red: 1, green: 0.45, blue: 0.42)) }
                     }
                     .padding(.horizontal, 14).padding(.vertical, 8)
