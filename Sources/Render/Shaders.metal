@@ -76,6 +76,36 @@ fragment float4 nv12_fragment(VOut in [[stage_in]],
     return float4(saturate(p.matrix * ycc), 1.0);
 }
 
+fragment float4 orbit_cleanvision_nv12_fragment(VOut in [[stage_in]],
+                              texture2d<float> yTex [[texture(0)]],
+                              texture2d<float> uvTex [[texture(1)]],
+                              texture2d<float> correction [[texture(2)]],
+                              constant YUVParams &p [[buffer(0)]],
+                              constant float &strength [[buffer(1)]]) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    float y = yTex.sample(s, in.uv).r;
+    float2 uv;
+    if (p.chroma.z < 0.5) {
+        uv = uvTex.sample(s, in.uv + p.chroma.xy).rg;
+    } else {
+        float2 size = float2(uvTex.get_width(), uvTex.get_height());
+        float2 st = (in.uv + p.chroma.xy) * size - 0.5;
+        float2 i = floor(st), f = st - i;
+        float3 sum = guided_chroma(yTex, uvTex, i, size, (1.0 - f.x) * (1.0 - f.y), y, p.chroma)
+                   + guided_chroma(yTex, uvTex, i + float2(1, 0), size, f.x * (1.0 - f.y), y, p.chroma)
+                   + guided_chroma(yTex, uvTex, i + float2(0, 1), size, (1.0 - f.x) * f.y, y, p.chroma)
+                   + guided_chroma(yTex, uvTex, i + float2(1, 1), size, f.x * f.y, y, p.chroma);
+        uv = sum.xy / sum.z;
+    }
+    float3 ycc = (float3(y, uv) - p.offset) * p.scale;
+    // Bounded same-frame luma residual, attenuated on high-contrast edges to protect HUD/text.
+    float edge = max(abs(dfdx(ycc.x)), abs(dfdy(ycc.x)));
+    float gate = 1.0f - smoothstep(0.018f, 0.075f, edge);
+    float delta = clamp(correction.sample(s, in.uv).r, -4.0f/255.0f, 4.0f/255.0f);
+    ycc.x = saturate(ycc.x + delta * clamp(strength, 0.0f, 0.35f) * gate);
+    return float4(saturate(p.matrix * ycc), 1.0);
+}
+
 // I420 (three planes) fallback.
 fragment float4 i420_fragment(VOut in [[stage_in]],
                               texture2d<float> yTex [[texture(0)]],
@@ -281,6 +311,32 @@ static float fine_detail_delta(float centre, float mean, float lo, float hi, flo
 }
 // END FINE DETAIL POLICY
 
+// ORBIT MLP v1: trained on procedural textures/edges with blur, noise and JPEG degradation.
+// Five existing luma samples, 5 -> 8 ReLU -> 1 residual; no added texture reads.
+static float orbit_neural_delta(float y, float yn, float yd, float yl, float yr, float strength) {
+    float lo = min(y, min(min(yn, yd), min(yl, yr)));
+    float hi = max(y, max(max(yn, yd), max(yl, yr)));
+    float m = (yn + yd + yl + yr) * 0.25f;
+    float4 f = float4(y - 0.5f, (m-y)*4.0f, (lo-y)*4.0f, (hi-y)*4.0f);
+    float f4 = abs(abs(yn-yd)-abs(yl-yr))*4.0f;
+    float v = 0.019526113f;
+    v += 0.566785693f * max(0.0f, dot(f, float4(-0.363696218f, -0.339967847f, 0.246698350f, -0.284654737f)) + f4 * 0.085104086f + 0.195267320f);
+    v += 0.209523797f * max(0.0f, dot(f, float4(-0.250777602f, -0.161738947f, 0.174366370f, -0.433725148f)) + f4 * -0.148574769f + 0.136439905f);
+    v += -0.822839320f * max(0.0f, dot(f, float4(-0.066394135f, 1.016712785f, 0.947396994f, 0.228815675f)) + f4 * 0.055940095f + 0.305975646f);
+    v += 0.333691001f * max(0.0f, dot(f, float4(0.302504778f, 0.782743096f, 0.126663849f, 0.175662160f)) + f4 * 0.154405698f + 0.311481208f);
+    v += -0.264653832f * max(0.0f, dot(f, float4(-0.422043175f, 0.708032250f, 0.059711091f, 0.471596450f)) + f4 * 0.119077928f + 0.103730984f);
+    v += -0.448534399f * max(0.0f, dot(f, float4(-0.372844934f, 1.273596525f, 0.229709402f, 0.350941062f)) + f4 * 0.031677138f + 0.154527783f);
+    v += 1.178237438f * max(0.0f, dot(f, float4(-0.089404084f, 1.640522122f, 0.422061056f, 0.758269370f)) + f4 * -0.073063307f + -0.320480108f);
+    v += 0.333305269f * max(0.0f, dot(f, float4(-0.082869522f, 0.060800038f, 0.326930732f, -0.173529401f)) + f4 * 0.123612322f + 0.283886284f);
+    float delta = clamp(v / 16.0f, -6.0f/255.0f, 6.0f/255.0f) * saturate(strength);
+    return clamp(delta, lo-y, hi-y);
+}
+
+kernel void orbit_neural_probe(device float *out [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    float y = float(i % 251u) / 250.0f;
+    out[i] = orbit_neural_delta(y, saturate(y+0.02f), saturate(y-0.01f), saturate(y+0.04f), saturate(y-0.03f), 1.0f);
+}
+
 static float4 present(VOut in, texture2d<float> tex, texture2d<float> ambientTex, constant PresentParams &p,
                       constant SpatialFillWarp *warp) {
     constexpr sampler s(filter::linear, address::clamp_to_zero);
@@ -330,7 +386,20 @@ static float4 present(VOut in, texture2d<float> tex, texture2d<float> ambientTex
                 float yl = dot(l, luma), yr = dot(r, luma);
                 float lo = min(y, min(min(yn, yd), min(yl, yr)));
                 float hi = max(y, max(max(yn, yd), max(yl, yr)));
-                float delta = fine_detail_delta(y, (yn + yd + yl + yr) * 0.25, lo, hi, p.sharpen.x);
+                // Reuse existing samples: in the fine detail profile, avoid crossing a
+                // strong directional edge when estimating the local background. This
+                // is a bounded spatial heuristic, not learned texture reconstruction.
+                float vertical = abs(yn - yd);
+                float horizontal = abs(yl - yr);
+                float balance = (horizontal + 2.0f / 255.0f) /
+                                (vertical + horizontal + 4.0f / 255.0f);
+                float directionalMean = mix((yl + yr) * 0.5f, (yn + yd) * 0.5f, balance);
+                float crossMean = (yn + yd + yl + yr) * 0.25f;
+                float edgeWeight = smoothstep(4.0f / 255.0f, 20.0f / 255.0f, abs(vertical - horizontal));
+                float mean = mix(crossMean, directionalMean, 0.65f * edgeWeight);
+                float delta = p.sharpen.y >= 1.5f
+                    ? orbit_neural_delta(y, yn, yd, yl, yr, p.sharpen.y >= 2.5f ? 1.0f : 0.5f)
+                    : fine_detail_delta(y, mean, lo, hi, p.sharpen.x);
                 // Keep channels in gamut without channel-specific clipping that would create colour shifts.
                 c += float3(clamp(delta, -min(c.r, min(c.g, c.b)), 1.0 - max(c.r, max(c.g, c.b))));
             }
@@ -350,10 +419,25 @@ static float4 present(VOut in, texture2d<float> tex, texture2d<float> ambientTex
         float ang = hash12(seed + 17.0) * 6.2831853;
         float2 o = float2(cos(ang), sin(ang)) * dist * p.deband.xy;
         float2 q = float2(-sin(ang), cos(ang)) * dist * p.deband.xy;
-        float3 avg = (tex.sample(s, uv + o).rgb + tex.sample(s, uv - o).rgb +
-                      tex.sample(s, uv + q).rgb + tex.sample(s, uv - q).rgb) * 0.25;
-        float3 keep = step(float3(p.deband.z), abs(raw - avg));
-        c = mix(avg, c, keep);
+        float3 a = tex.sample(s, uv + o).rgb, b = tex.sample(s, uv - o).rgb;
+        float3 e = tex.sample(s, uv + q).rgb, f = tex.sample(s, uv - q).rgb;
+        float3 avg = (a + b + e + f) * 0.25;
+        if (p.sharpen.y > 0.5) {
+            // Do not mistake opposite sides of a detailed edge for a flat gradient
+            // merely because their average resembles its centre. No extra samples.
+            float3 lo = min(raw, min(min(a, b), min(e, f)));
+            float3 hi = max(raw, max(max(a, b), max(e, f)));
+            float3 range = hi - lo;
+            float maxRange = max(range.r, max(range.g, range.b));
+            float3 diff = abs(raw - avg);
+            float maxDiff = max(diff.r, max(diff.g, diff.b));
+            float flatness = (1.0f - smoothstep(p.deband.z, 3.0f * p.deband.z, maxRange)) *
+                             (1.0f - smoothstep(0.5f * p.deband.z, p.deband.z, maxDiff));
+            c = mix(c, avg, 0.65f * flatness);
+        } else {
+            float3 keep = step(float3(p.deband.z), abs(raw - avg));
+            c = mix(avg, c, keep);
+        }
         c = saturate(c + (hash12(seed + 71.0) - 0.5) * p.deband.w);
     }
 
@@ -508,3 +592,66 @@ fragment float4 framegen_compose_fragment(VOut in [[stage_in]],
     }
     return total > 0.0 ? sum / total : t0.sample(s, in.uv);
 }
+
+// BEGIN ORBIT MOTION LAB. Offline only; no live renderer resources or resolution changes.
+// A vector maps a block in A to its best matching position in B. z is confidence.
+kernel void orbit_motion_match(texture2d<float, access::read> a [[texture(0)]],
+                               texture2d<float, access::read> b [[texture(1)]],
+                               device float4 *vectors [[buffer(0)]],
+                               uint2 gid [[thread_position_in_grid]]) {
+    uint w=a.get_width(), h=a.get_height(), cols=(w+7)/8, rows=(h+7)/8;
+    if(gid.x>=cols || gid.y>=rows) return;
+    uint idx=gid.y*cols+gid.x; vectors[idx]=float4(0);
+    int2 origin=int2(gid)*8;
+    // Exclude edge blocks: all candidates must have the same valid support.
+    if(any(origin<6) || origin.x+7+6>=int(w) || origin.y+7+6>=int(h)) return;
+    float sample[16]; float lo=1.0f, hi=0.0f;
+    for(int y=0;y<4;y++) for(int x=0;x<4;x++) {
+        float v=a.read(uint2(origin+int2(x*2+1,y*2+1))).r;
+        sample[y*4+x]=v; lo=min(lo,v); hi=max(hi,v);
+    }
+    if(hi-lo<0.06f) return; // textureless / ambiguous
+    float best=1e9f, second=1e9f; int2 delta=int2(0);
+    for(int dy=-6;dy<=6;dy++) for(int dx=-6;dx<=6;dx++) {
+        float cost=0;
+        for(int y=0;y<4;y++) for(int x=0;x<4;x++)
+            cost+=abs(sample[y*4+x]-b.read(uint2(origin+int2(x*2+1+dx,y*2+1+dy))).r);
+        cost*=0.0625f;
+        if(cost<best) { second=best; best=cost; delta=int2(dx,dy); }
+        else if(cost<second) second=cost;
+    }
+    // Reject cuts, poor matches, repeated patterns, and saturated search boundary.
+    float margin=second-best;
+    if(best>0.065f || margin<0.009f || any(abs(delta)>=6)) return;
+    vectors[idx]=float4(float2(delta),min(1.0f,margin/0.04f),best);
+}
+kernel void orbit_motion_midpoint(texture2d<float, access::sample> a [[texture(0)]],
+                                  texture2d<float, access::sample> b [[texture(1)]],
+                                  texture2d<float, access::write> out [[texture(2)]],
+                                  device const float4 *forward [[buffer(0)]],
+                                  device const float4 *backward [[buffer(1)]],
+                                  constant uint &protectHUD [[buffer(2)]],
+                                  uint2 gid [[thread_position_in_grid]]) {
+    uint w=out.get_width(), h=out.get_height(), cols=(w+7)/8, rows=(h+7)/8;
+    if(gid.x>=w || gid.y>=h) return;
+    constexpr sampler s(coord::pixel,filter::linear,address::clamp_to_edge);
+    float2 pos=float2(gid)+0.5f;
+    float4 f=forward[(gid.y/8)*cols+gid.x/8];
+    int2 other=clamp(int2(floor((pos+f.xy)/8.0f)),int2(0),int2(int(cols)-1,int(rows)-1));
+    float4 r=backward[uint(other.y)*cols+uint(other.x)];
+    float v=b.sample(s,pos).r;
+    // Conservative screen-space exclusion, not semantic HUD detection. Copy B exactly in
+    // likely corner-overlay regions; use confidence/photometric gating everywhere else.
+    float2 uv=pos/float2(w,h);
+    bool hud=protectHUD!=0 && ((uv.x<0.30f && uv.y>0.70f) ||
+                              (uv.x>0.70f && uv.y<0.23f) ||
+                              (uv.x<0.30f && uv.y<0.20f) ||
+                              (uv.x>0.72f && uv.y>0.77f));
+    // Consistency and photometric check: no blind blend of occlusions or scene cuts.
+    if(!hud && f.z>0 && r.z>0 && length(f.xy+r.xy)<=1.5f) {
+        float va=a.sample(s,pos-f.xy*0.5f).r, vb=b.sample(s,pos+f.xy*0.5f).r;
+        if(abs(va-vb)<0.075f) v=(va+vb)*0.5f;
+    }
+    out.write(float4(v,0,0,1),gid);
+}
+// END ORBIT MOTION LAB

@@ -12,6 +12,10 @@ import CoreMedia
 import QuartzCore
 #if os(iOS)
 import UIKit
+#if !targetEnvironment(simulator)
+import CoreML
+import Accelerate
+#endif
 #endif
 
 // BEGIN TURBO SCALE PROFILES
@@ -35,6 +39,182 @@ enum TurboScaleTestProfile: String, CaseIterable {
     }
 }
 // END TURBO SCALE PROFILES
+// BEGIN ORBIT ADAPTIVE BUDGET (also compiled in standalone policy tests)
+// BEGIN ORBIT PERFORMANCE MODE
+/// A workload policy, not a CPU/GPU frequency or OS-level performance override.
+enum OrbitPerformanceMode: String, CaseIterable, Hashable {
+    case automatic, sustained
+    static let key = "orbit.performance.mode.v1"
+    static let defaultMode: Self = .sustained
+    var label: String { self == .sustained ? "Maximale Dauerleistung" : "Automatisch" }
+    var keepsGPUAwake: Bool { self == .sustained }
+    func limits(warm: Bool) -> (stopGPU: Double, stopP95: Double, resumeGPU: Double, resumeP95: Double) {
+        // Experimental starting thresholds, not A18 benchmark results.
+        // Even maximum mode leaves headroom in the 16.67 ms display interval.
+        if self == .sustained && !warm { return (11.5, 14.0, 9.5, 12.0) }
+        return (10.5, 13.5, 8.5, 11.5)
+    }
+}
+// END ORBIT PERFORMANCE MODE
+
+struct OrbitBudgetSample {
+    let at: Double
+    let gpuMs: Double
+    let p95Ms: Double
+}
+
+/// One renderer owns the policy; no background tasks, CPU/GPU clock controls, or resolution changes.
+struct OrbitAdaptiveBudget {
+    private(set) var allowed = false
+    private(set) var reason = "Kalibrierung"
+    private var lastSample: Double?
+    private var healthyWindows = 0
+    private var cooldownUntil = 0.0
+    private var lastMode: OrbitPerformanceMode = .automatic
+
+    mutating func evaluate(now: Double, sample: OrbitBudgetSample?, pressure: Bool,
+                           mode: OrbitPerformanceMode = .automatic, warm: Bool = false) -> Bool {
+        if mode != lastMode {
+            lastMode = mode; allowed = false; healthyWindows = 0
+            lastSample = sample?.at
+            // Preserve a previous thermal or overload cooldown across mode changes.
+            reason = "Leistungsprofil neu kalibrieren"
+        }
+        let limits = mode.limits(warm: warm)
+        if pressure {
+            allowed = false; healthyWindows = 0
+            cooldownUntil = now + 15
+            // A window collected before or during pressure cannot reopen the filter.
+            lastSample = sample?.at
+            reason = "Temperatur / Stromsparmodus"
+            return false
+        }
+        guard let sample, now.isFinite, sample.at.isFinite, sample.gpuMs.isFinite,
+              sample.p95Ms.isFinite, sample.gpuMs > 0, sample.p95Ms > 0,
+              now >= sample.at, now - sample.at <= 5 else {
+            allowed = false; healthyWindows = 0; reason = "Messwerte fehlen / veraltet"
+            return false
+        }
+        // Apply tighter warm-state thresholds immediately, even for an already seen window.
+        if sample.gpuMs >= limits.stopGPU || sample.p95Ms >= limits.stopP95 {
+            if sample.at != lastSample || allowed { cooldownUntil = now + 15 }
+            lastSample = sample.at
+            allowed = false; healthyWindows = 0
+            reason = "GPU-Zeitbudget"
+            return false
+        }
+        guard sample.at != lastSample else { return allowed }
+        lastSample = sample.at
+        if allowed { return true }
+        guard now >= cooldownUntil else { reason = "Abkühlphase"; return false }
+        if sample.gpuMs <= limits.resumeGPU && sample.p95Ms <= limits.resumeP95 {
+            healthyWindows += 1
+            if healthyWindows >= 2 { allowed = true; reason = "Aktiv" }
+            else { reason = "Kalibrierung" }
+        } else { healthyWindows = 0; reason = "Warte auf Leistungsreserve" }
+        return allowed
+    }
+}
+// END ORBIT ADAPTIVE BUDGET
+
+// BEGIN ORBIT SIMPLE PRESETS
+/// Stable, user-facing profiles; experiments never become the default implicitly.
+enum OrbitGamePreset: String, CaseIterable, Hashable {
+    case balanced, direct, details
+    static let key = "orbit.game.preset.v1"
+    static var saved: Self { Self(rawValue: UserDefaults.standard.string(forKey: key) ?? "") ?? .balanced }
+    var label: String {
+        switch self {
+        case .balanced: return "Ausgewogen"
+        case .direct: return "Direkt"
+        case .details: return "Feindetails"
+        }
+    }
+    var picture: OrbitPictureProfile { self == .details ? .details : .balanced }
+    var bypass: Bool { self == .direct }
+    static func matching(picture: OrbitPictureProfile, bypass: Bool) -> Self? {
+        allCases.first { $0.picture == picture && $0.bypass == bypass }
+    }
+}
+// END ORBIT SIMPLE PRESETS
+
+// BEGIN ORBIT LIVE ADMISSION
+/// Observe original-frame coverage without using stale results or deliberately delaying presentation.
+struct OrbitLiveAdmission {
+    enum Outcome { case warming, paused, hit, miss, unsupported }
+    struct Decision { let strength: Float; let pauseUntil: Double? }
+    private(set) var active = false
+    private(set) var hits = 0
+    private(set) var count = 0
+    private(set) var lastWindowHits = 0
+    private(set) var lastWindowCount = 0
+    private(set) var applied = 0
+    private var consecutiveMisses = 0
+    private var consecutiveHits = 0
+    private var pauseUntil = 0.0
+
+    mutating func observe(_ result: Outcome, now: Double) -> Decision {
+        let none = Decision(strength: 0, pauseUntil: nil)
+        guard now.isFinite, now >= pauseUntil else { return none }
+        switch result {
+        case .warming, .paused: return none
+        case .unsupported:
+            active = false; hits = 0; count = 0; consecutiveHits = 0; consecutiveMisses = 0
+            return none
+        case .hit, .miss: break
+        }
+        let hit = result == .hit
+        count += 1
+        if hit { hits += 1; consecutiveHits = min(12, consecutiveHits + 1); consecutiveMisses = 0 }
+        else { consecutiveHits = 0; consecutiveMisses += 1 }
+        if active, consecutiveMisses >= 2 { return backOff(now: now) }
+        if count == 30 {
+            lastWindowHits = hits; lastWindowCount = count
+            let qualified = hits >= 28
+            hits = 0; count = 0
+            guard qualified else { return backOff(now: now) }
+            if !active { consecutiveHits = hit ? 1 : 0 }
+            active = true
+        }
+        guard active && hit else { return none }
+        // Bounded fade after qualification or a single miss; no previous-frame correction is reused.
+        applied += 1
+        return Decision(strength: 0.35 * Float(consecutiveHits) / 12, pauseUntil: nil)
+    }
+
+    private mutating func backOff(now: Double) -> Decision {
+        active = false; consecutiveHits = 0; consecutiveMisses = 0
+        hits = 0; count = 0; pauseUntil = now + 15
+        return Decision(strength: 0, pauseUntil: pauseUntil)
+    }
+}
+// END ORBIT LIVE ADMISSION
+
+
+
+// R02: per-session picture experiments. Never changes the negotiated stream resolution.
+enum OrbitPictureProfile: String, CaseIterable {
+    case balanced, reference, details, neuralSoft, neural, cleanVision
+    var label: String {
+        switch self {
+        case .balanced: "Ausgewogen"
+        case .reference: "Referenz"
+        case .details: "Feindetails"
+        case .neuralSoft: "ML Sanft"
+        case .neural: "ML Details"
+        case .cleanVision: "CleanVision Live (Test)"
+        }
+    }
+    var usesML: Bool { self == .neuralSoft || self == .neural || self == .cleanVision }
+    static var availableProfiles: [Self] {
+        #if os(iOS) && !targetEnvironment(simulator)
+        return allCases
+        #else
+        return allCases.filter { $0 != .cleanVision }
+        #endif
+    }
+}
+
 
 /// Receives decoded frames from libwebrtc, converts YUV→RGB on the GPU and upscales with MetalFX Spatial.
 ///
@@ -66,6 +246,14 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
     private let commandQueue: MTLCommandQueue
     private var textureCache: CVMetalTextureCache?
     private var nv12Pipeline: MTLRenderPipelineState!
+    private var orbitLivePipeline: MTLRenderPipelineState?
+    #if os(iOS) && !targetEnvironment(simulator)
+    private let orbitLive: OrbitLiveWorker
+    // renderLock owns admission and the status, worker owns its mailbox and model.
+    private var orbitLiveAdmission = OrbitLiveAdmission()
+    private var orbitLiveLastReport: Double = 0
+    private var orbitLiveWasEnabled = false
+    #endif
     private var i420Pipeline: MTLRenderPipelineState!
     private var presentPipeline: MTLRenderPipelineState!
     private var presentPipelineEDR: MTLRenderPipelineState!
@@ -108,6 +296,8 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
         var sharpness = 3
         var sharpenScale: Float = 1
         var fineDetails = false
+        var orbitPictureProfile: OrbitPictureProfile = .balanced
+        var orbitPerformanceMode: OrbitPerformanceMode = .automatic
         var edr: EDRExpansion = .off
         var ambient = true
         var pictureAnchorY = 0.5
@@ -170,6 +360,8 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
     private var suspended = false
     private var status = "-"
     private var rendered = 0
+    // renderLock owns the ML budget hysteresis.
+    private var orbitAdaptiveBudget = OrbitAdaptiveBudget()
     private var presentedCallback: ((UInt32, CFTimeInterval, CFTimeInterval) -> Void)?
     private var captureRequest: CaptureRequest?
     // Smart Spatial Fill: the tracker runs on `analysisQueue` from a small luma copy of each frame; the present
@@ -213,6 +405,16 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
     /// Contrast-adaptive sharpening of the picture in the present pass: 0 off … 10 strongest.
     var sharpness: Int { get { read(\.sharpness) } set { write(\.sharpness, newValue) } }
     var fineDetails: Bool { get { read(\.fineDetails) } set { write(\.fineDetails, newValue) } }
+    var orbitPerformanceMode: OrbitPerformanceMode {
+        get { read(\.orbitPerformanceMode) }
+        set { write(\.orbitPerformanceMode, newValue) }
+    }
+    func setOrbitPictureProfile(_ profile: OrbitPictureProfile) {
+        lock.lock()
+        config.orbitPictureProfile = profile
+        config.fineDetails = profile == .details || profile.usesML
+        lock.unlock()
+    }
     /// Multiplier (0…1) on `sharpness`, to back the sharpening off without touching the setting.
     var sharpenScale: Float { get { read(\.sharpenScale) } set { write(\.sharpenScale, newValue) } }
     /// SDR→EDR highlight expansion. `.off` keeps the 8-bit SDR drawable.
@@ -410,8 +612,27 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
         }
         self.device = device
         commandQueue = queue
+        #if os(iOS) && !targetEnvironment(simulator)
+        orbitLive = OrbitLiveWorker(device: device)
+        #endif
         super.init()
         CVMetalTextureCacheCreate(nil, nil, device, nil, &textureCache)
+        // Diagnostic only: a separate native Metal 4 allocation probe. No work is
+        // submitted to a second queue and no unverified backend owns live frames.
+        #if os(iOS) && !targetEnvironment(simulator)
+        if #available(iOS 26.0, *), device.supportsFamily(.metal4) {
+            let queue4 = device.makeMTL4CommandQueue()
+            let allocator4 = device.makeCommandAllocator()
+            let buffer4 = device.makeCommandBuffer()
+            if queue4 != nil && allocator4 != nil && buffer4 != nil {
+                log("Metal4", "Native queue/allocator/buffer creation OK; live video uses existing Metal renderer")
+            } else {
+                log("Metal4", "Native allocation failed; live video unchanged")
+            }
+        } else {
+            log("Metal4", "Unavailable on this OS/GPU; live video unchanged")
+        }
+        #endif
         let lib = try device.makeDefaultLibrary(bundle: .main)
         func pipeline(_ frag: String, _ fmt: MTLPixelFormat, blend: Bool = false) throws -> MTLRenderPipelineState {
             let d = MTLRenderPipelineDescriptor()
@@ -426,6 +647,10 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
             return try device.makeRenderPipelineState(descriptor: d)
         }
         nv12Pipeline = try pipeline("nv12_fragment", Self.intermediateFormat)
+        #if os(iOS) && !targetEnvironment(simulator)
+        // Missing optional shader does not prevent normal Remote Play/Cloud from starting.
+        orbitLivePipeline = try? pipeline("orbit_cleanvision_nv12_fragment", Self.intermediateFormat)
+        #endif
         i420Pipeline = try pipeline("i420_fragment", Self.intermediateFormat)
         presentPipeline = try pipeline("present_fragment", .bgra8Unorm)
         presentPipelineEDR = try pipeline("present_fragment", .rgba16Float)
@@ -460,7 +685,12 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
     }
 
     #if os(iOS)
-    @objc private func appDidEnterBackground() { lock.lock(); suspended = true; lock.unlock(); frameGenerator.suspended = true }
+    @objc private func appDidEnterBackground() {
+        lock.lock(); suspended = true; lock.unlock(); frameGenerator.suspended = true
+        #if !targetEnvironment(simulator)
+        orbitLive.setEnabled(false)
+        #endif
+    }
     // The picture on screen may be gone after a spell in the background: have the next tick draw it again.
     @objc private func appWillEnterForeground() { lock.lock(); suspended = false; tickKey = nil; lock.unlock(); frameGenerator.suspended = false }
     #endif
@@ -490,9 +720,19 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
         lock.lock()
         lastArrival = now
         let classifyForTurbo = wantsTurboDiagnostics || requestedFrameGeneration == .turbo
+        #if os(iOS) && !targetEnvironment(simulator)
+        let offerCleanVision = config.orbitPictureProfile == .cleanVision && !suspended
+        #endif
         lock.unlock()
         // Every pixel of the frame against the one before, once, for whoever asks whether it is a new picture.
         let generating = frameGenerator.mode != .off
+        #if os(iOS) && !targetEnvironment(simulator)
+        if !generating, offerCleanVision,
+           frame.width == 1920, frame.height == 1080,
+           let pb = (frame.buffer as? RTCCVPixelBuffer)?.pixelBuffer {
+            orbitLive.offer(pb, rtp: rtp, arrived: now)
+        }
+        #endif
         var change: LumaChange?
         if generating || frameCounter.enabled || classifyForTurbo {
             change = repeatWatch.change(to: (frame.buffer as? RTCCVPixelBuffer)?.pixelBuffer)
@@ -500,6 +740,12 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
         } else {
             repeatWatch = RepeatWatch()
         }
+        #if os(iOS)
+        if classifyForTurbo, let change, let pb = (frame.buffer as? RTCCVPixelBuffer)?.pixelBuffer {
+            OrbitMotionCapture.shared.offer(owner: ObjectIdentifier(self), pixel: pb, rtp: rtp,
+                                            repeatFrame: change.isRepeat, cut: change.isCut)
+        }
+        #endif
         turboDiagnostics.decoded(at: now, repeated: change?.isRepeat)
         // With frame generation on, the generator hands the frames to `submit`: the same ones, later some of
         // them, and its own in between.
@@ -745,6 +991,65 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
         lastLayoutKey = layoutKey
         guard width > 0, height > 0, let cmd = commandQueue.makeCommandBuffer() else { return false }
         let upscaler = config.effectiveUpscaler
+        let picture = config.orbitPictureProfile
+        var mlAllowed = false
+        if picture.usesML {
+            let info = ProcessInfo.processInfo
+            let thermal = info.thermalState
+            lock.lock(); let protectingOriginals = turboDisplayGuard.protectsDisplay; lock.unlock()
+            let pressure = thermal == .serious || thermal == .critical || info.isLowPowerModeEnabled || protectingOriginals
+            mlAllowed = orbitAdaptiveBudget.evaluate(now: CACurrentMediaTime(), sample: timing.orbitSample,
+                pressure: pressure, mode: config.orbitPerformanceMode, warm: thermal != .nominal)
+        } else { orbitAdaptiveBudget = OrbitAdaptiveBudget() }
+        var liveTexture: MTLTexture?
+        var liveStrength: Float = 0
+        var liveStatus = ""
+        #if os(iOS) && !targetEnvironment(simulator)
+        // Never stack frame generation and the first CleanVision live experiment. The existing
+        // comparison switch can turn interpolation off without changing resolution or output.
+        let liveSelected = picture == .cleanVision
+        var liveEligible = false
+        if liveSelected && mlAllowed {
+            lock.lock(); let foreground = !suspended; lock.unlock()
+            liveEligible = foreground && frameGenerator.mode == .off && upscaler != .videoToolbox && orbitLivePipeline != nil
+        }
+        if liveEligible || orbitLiveWasEnabled { orbitLive.setEnabled(liveEligible) }
+        let wasEnabled = orbitLiveWasEnabled
+        orbitLiveWasEnabled = liveEligible
+        if !liveEligible {
+            if wasEnabled || liveSelected { orbitLiveAdmission = OrbitLiveAdmission() }
+            if liveSelected {
+                liveStatus = !mlAllowed ? "CleanVision: \(orbitAdaptiveBudget.reason)" : "CleanVision: Originalbilder / MetalFX erforderlich"
+            }
+        } else if let item, !item.generated, item.isRepeat != true {
+            let now = CACurrentMediaTime()
+            let result: OrbitLiveWorker.Result
+            if item.frame.width == 1920, item.frame.height == 1080,
+               let pb = (item.frame.buffer as? RTCCVPixelBuffer)?.pixelBuffer {
+                result = orbitLive.take(pb, rtp: item.rtp, now: now)
+            } else { result = .unsupported }
+            let outcome: OrbitLiveAdmission.Outcome
+            switch result {
+            case .warming: outcome = .warming; liveStatus = "CleanVision: Modell wird geladen"
+            case .paused: outcome = .paused; liveStatus = "CleanVision: Abkühl-/Messpause"
+            case .unsupported: outcome = .unsupported; liveStatus = "CleanVision: NV12 1080p / Modell nicht verfügbar"
+            case .miss: outcome = .miss; liveStatus = "CleanVision: Original (Frist verpasst)"
+            case .hit(let output):
+                outcome = .hit
+                liveStatus = String(format: "CleanVision: Ergebnis %.1f ms", output.workMs)
+            }
+            let decision = orbitLiveAdmission.observe(outcome, now: now)
+            if let until = decision.pauseUntil { orbitLive.backOff(until: until) }
+            if decision.strength > 0, case .hit(let output) = result {
+                liveTexture = output.texture; liveStrength = decision.strength
+                liveStatus += " · Korrektur aktiv"
+            } else if outcome == .hit { liveStatus += " · Kalibrierung" }
+            if now - orbitLiveLastReport >= 5 {
+                orbitLiveLastReport = now
+                log("OrbitLive", "\(liveStatus); Treffer letztes Fenster \(orbitLiveAdmission.lastWindowHits)/\(orbitLiveAdmission.lastWindowCount); angewendet \(orbitLiveAdmission.applied)")
+            }
+        }
+        #endif
         // The ML scaler's session holds a model: let go of it when it is no longer the one in use.
         if upscaler != lastUpscaler {
             if lastUpscaler == .videoToolbox, #available(macOS 26.0, iOS 26.0, *) { vtsr?.reset() }
@@ -813,7 +1118,8 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
         let encodeStart = CACurrentMediaTime()
         var vtActive = false
         if let f = frame {
-            vtActive = convert(f, cmd, targetWidth: outW, targetHeight: outH, upscaler: upscaler, chromaUpsampling: config.chromaUpsampling)
+            vtActive = convert(f, cmd, targetWidth: outW, targetHeight: outH, upscaler: upscaler, chromaUpsampling: config.chromaUpsampling,
+                               orbitCorrection: liveTexture, orbitStrength: liveStrength)
             if let request = takeCaptureRequest(), let rgb = rgbTexture { capture(rgb, cmd, request, upscaled: vtActive) }
             if fills, config.spatialFill.isSmart, let rgb = rgbTexture {
                 analyse(rgb, lumaPlane: lastLumaPlane, cmd, at: tickTime, expansion: expansion, vertical: vertical, mode: config.spatialFill,
@@ -866,8 +1172,12 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
         if !skipMetalFX, upscaler != .off, outW >= rgb.width, outH >= rgb.height, outW * outH > rgb.width * rgb.height, outW <= 16384, outH <= 16384 {
             if let up = upscale(rgb, to: outW, outH, cmd) { source = up; metalFXActive = true } else { metalFXActive = false }
         } else { metalFXActive = false }
-        let lobe = Self.sharpenLobe(sharpness: config.sharpness, scale: config.sharpenScale)
-        let threshold = config.deband ? Self.debandThreshold(boost: config.debandBoost) : 0
+
+        // Fall back to the original balanced filter during heat or GPU pressure,
+        // without changing resolution or frame pacing.
+        let detailMode: Float = picture == .cleanVision ? 0 : (picture.usesML ? (mlAllowed ? (picture == .neuralSoft ? 2 : 3) : 0) : (config.fineDetails ? 1 : 0))
+        let lobe: Float = picture == .reference ? 0 : Self.sharpenLobe(sharpness: config.sharpness, scale: config.sharpenScale)
+        let threshold: Float = picture != .reference && config.deband ? Self.debandThreshold(boost: config.debandBoost) : 0
         var label = ""
         if frame != nil {
             // What ran for this frame, not what was asked for: the ceiling and the fallbacks are already in.
@@ -876,9 +1186,12 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
             if upscaler == .videoToolbox { parts.append(vtActive ? "VT ML \(vtStatus)" : "VT ML: \(vtStatus)") }
             parts.append(metalFXActive ? "MetalFX \(rgb.width)x\(rgb.height)→\(outW)x\(outH)" : "bilinear \(rgb.width)x\(rgb.height)→\(outW)x\(outH)")
             if upscaler != config.upscaler { parts.append("capped at \(upscaler.rawValue)") }
-            if lobe > 0 && config.fineDetails { parts.append("Fine details: bounded luma sharpening") }
+            if picture == .reference { parts.append("Orbit reference: no sharpen/deband") }
+            if picture == .cleanVision { parts.append(liveStatus.isEmpty ? "CleanVision: Original" : liveStatus) }
+            else if picture.usesML { parts.append(mlAllowed && lobe > 0 ? "Orbit MLP v1: \(picture.rawValue)" : "Orbit MLP fallback: \(orbitAdaptiveBudget.reason)") }
+            else if lobe > 0 && config.fineDetails { parts.append("Fine details: bounded luma sharpening") }
             if lobe > 0 { parts.append("sharpen \(config.sharpness)" + (config.sharpenScale < 1 ? String(format: " ×%.2f", max(config.sharpenScale, 0)) : "")) }
-            if config.deband { parts.append("deband" + (config.debandBoost > 1 ? String(format: " ×%.2f", min(config.debandBoost, 2)) : "")) }
+            if threshold > 0 { parts.append("deband" + (config.debandBoost > 1 ? String(format: " ×%.2f", min(config.debandBoost, 2)) : "")) }
             if wantAmbient { parts.append("ambient bars") }
             if warp != nil { parts.append(warpLabel) }
             if generated != nil { parts.append("generated bars: " + generatedBars.status) }
@@ -899,7 +1212,7 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
             edr: SIMD4(peak, 0.5, frameSeed, edrDrawable ? 1 : 0),
             // 75 % of the picture's brightness at its edge, down to 1/e of that 0.3 picture heights away.
             ambient: SIMD4(ambientSource != nil ? 1 : 0, 0.75, 0.3, 1.15),
-            sharpen: SIMD4(lobe, config.fineDetails ? 1 : 0, 0, 0))
+            sharpen: SIMD4(lobe, detailMode, 0, 0))
         // The same pass MTKView would describe: the drawable, cleared to black.
         let rpd = MTLRenderPassDescriptor()
         rpd.colorAttachments[0].texture = drawable.texture
@@ -1366,7 +1679,8 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
 
     /// Converts the frame to RGB in `rgbTexture`. Returns true when VideoToolbox ML upscaling was applied.
     private func convert(_ frame: RTCVideoFrame, _ cmd: MTLCommandBuffer, targetWidth: Int, targetHeight: Int,
-                         upscaler: Upscaler, chromaUpsampling: Bool) -> Bool {
+                         upscaler: Upscaler, chromaUpsampling: Bool,
+                         orbitCorrection: MTLTexture? = nil, orbitStrength: Float = 0) -> Bool {
         var vtApplied = false
         let w = Int(frame.width), h = Int(frame.height)
         if (w, h) != lastSize {
@@ -1425,7 +1739,12 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
                 let span: Float = full ? 1 : (tenBit ? 876.0 / 1023 : 219.0 / 255)
                 lastLumaPlane = (plane, black, 1 / span)
             }
-            enc.setRenderPipelineState(nv12Pipeline)
+            if !vtApplied, let correction = orbitCorrection, let livePipeline = orbitLivePipeline, orbitStrength > 0 {
+                enc.setRenderPipelineState(livePipeline)
+                enc.setFragmentTexture(correction, index: 2)
+                var strength = orbitStrength
+                enc.setFragmentBytes(&strength, length: MemoryLayout<Float>.stride, index: 1)
+            } else { enc.setRenderPipelineState(nv12Pipeline) }
             enc.setFragmentTexture(CVMetalTextureGetTexture(y), index: 0)
             enc.setFragmentTexture(CVMetalTextureGetTexture(uv), index: 1)
             enc.setFragmentBytes(&p, length: MemoryLayout<YUVParams>.stride, index: 0)
@@ -1554,6 +1873,8 @@ final class FrameTiming: @unchecked Sendable {
     private var gpu: [Double] = [], total: [Double] = []
     private(set) var summary = "-"
     private var windowGPU: Double?, windowTotal: Double?, windowP95: Double?
+    private var orbitLastSample: OrbitBudgetSample?
+    var orbitSample: OrbitBudgetSample? { lock.lock(); defer { lock.unlock() }; return orbitLastSample }
 
     func add(gpu g: Double, total t: Double, label: String) {
         lock.lock(); defer { lock.unlock() }
@@ -1562,6 +1883,9 @@ final class FrameTiming: @unchecked Sendable {
         func avg(_ a: [Double]) -> Double { a.reduce(0, +) / Double(a.count) }
         let sorted = total.sorted()
         windowGPU = avg(gpu); windowTotal = avg(total); windowP95 = sorted[Int(Double(sorted.count) * 0.95)]
+        if let g = windowGPU, let p = windowP95 {
+            orbitLastSample = OrbitBudgetSample(at: CACurrentMediaTime(), gpuMs: g, p95Ms: p)
+        }
         summary = String(format: "gpu %.2f ms (max %.2f), encode→done %.2f ms (p95 %.2f)",
                          avg(gpu), gpu.max() ?? 0, avg(total), sorted[Int(Double(sorted.count) * 0.95)])
         log("Timing", "\(label): \(summary)")
@@ -2008,3 +2332,248 @@ struct FramePacer<Frame> {
 
     mutating func reset() { self = FramePacer() }
 }
+
+#if os(iOS) && !targetEnvironment(simulator)
+/// Experimental same-frame Core ML residual. CPU+ANE is permitted; actual ANE execution is not guaranteed.
+/// All expensive work stays on the worker; render/decode only try-lock the single-slot mailbox.
+private final class OrbitLiveWorker: @unchecked Sendable {
+    static let width = 640, height = 360
+    private static let encodedModel = "CAMSmQEKFQoEbHVtYRoNKgsKBQHoAoAFEKCABFIZCghyZXNpZHVhbBoNKgsKBQHoAoAFEKCABKIGZApdT1JCSVQgQ2xlYW5WaXNpb24gTGl2ZSBDTk4gdjEgNjQweDM2MCwgcmF3IHJlc2lkdWFsIG11bHRpcGxpZWQgYnkgMTYsIHN5bnRoZXRpYyB0cmFpbmluZyBvbmx5EgMxLjCiH5MGCoIDCgVjb252MRIEbHVtYRoIZmVhdHVyZXOiBucCCAgQAVABogECAwPyAQIBAcICAgEBmgMAsAQB0gWjAgqgArAKLj77BJE+GfNLvRr+oT6P8IK+O744OnAberyuJHM+kGZFPpoKe75Z/bM+BFmcPtJyNj7qsts9fybPPkPSbL6Cnqo+9kGAPhhZH762Aq49yEMdvtYdIL2oogq+Pm5iPhy4hr6zWx2+kMTAvQV9Wr7sNTw8IKG4vhc5kz4s3Jy+3L9xPhxcGD0l+QW+OUtCPuuErD0jAI8+cSWqPYpyCL7cnho8F1mEvbPnSD4sPK0+/a5gPlqkCz7pPgM/6DWZPiGngj7qUqK+ll2xvtqJGb5Pkwm/mIl/PsppjD67fbQ+9aibPTge5T1P63s+SpSxvlzAmLzmM+u+jOGRvbSqWj5Y+aQ92Y1bvqy9Iz+KJDy+TpgCv8AlIT4AJB0/nq5nPdoFIgogBR+JPliJTr67R6m+9qKMvqBxTb4d3Jk9gI42PcTZaj4KHwoEcmVsdRIIZmVhdHVyZXMaCHBvc2l0aXZlkggCUgAK6gIKBWNvbnYyEghwb3NpdGl2ZRoIcmVzaWR1YWyiBssCCAEQCFABogECAwPyAQIBAcICAgEBmgMAsAQB0gWjAgqgAnBJT70E+n29t/FVPSa7PL3X8xc+DCPcu7OsGzz2BaC9opKCvFVZkT34ZTo9Zg7nvYhaVT5QVnE+awNKvlhaKL0czQI+MOezvawhK72siem9HDiKvWkr8Tyv3H68/zKvveYqNTsy3qS9rcTMveCP6r16/jC9FUGZvd8TGD6GwsS8g78MPNuYpr3VKVm9RRmMu10t4DwpdbS9SNq1vbXTkDycbPM9MogFPX0IqL2Nvia+YhXYvRME4b6+Or++p2HUvsLx6jwgmVi9lXaevdLmhzz5INM9GVvLPnBcH75kRQW+qF3XvRK8Br5iDB09S5klPvP1/T1dZAE+sXSzPj6/Cr6ojuY8sxpMPlYRJ72Qrk8+IbNqPtmXvb5wGHm9LVFHPdoFBgoEgZEHPA=="
+    private static let maxAge: Double = 0.040
+    struct Output {
+        let pixelBuffer: CVPixelBuffer
+        let rtp: UInt32
+        let arrived: Double
+        let texture: MTLTexture
+        let workMs: Double
+    }
+    enum Result { case warming, paused, miss, unsupported, hit(Output) }
+    private let device: MTLDevice
+    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "app.orbit.cleanvision.live", qos: .utility)
+    // Worker queue only: model and input workspace are never used concurrently.
+    private var model: MLModel?
+    private var input: MLMultiArray?
+    private var compiledModelURL: URL?
+    private var scaled = [UInt8](repeating: 0, count: 640 * 360)
+    // Mailbox: always protected by lock; never hold across Core ML, pixel locks or Metal allocation.
+    private var enabled = false, busy = false, ready = false, failed = false
+    private var epoch: UInt64 = 0
+    private var pauseUntil = 0.0
+    private var latest: Output?
+
+    init(device: MTLDevice) { self.device = device }
+    deinit {
+        model = nil
+        if let compiledModelURL { try? FileManager.default.removeItem(at: compiledModelURL) }
+    }
+    static var pressure: Bool {
+        let info = ProcessInfo.processInfo
+        return info.thermalState == .serious || info.thermalState == .critical || info.isLowPowerModeEnabled
+    }
+    static func supported(_ pb: CVPixelBuffer) -> Bool {
+        let format = CVPixelBufferGetPixelFormatType(pb)
+        return (format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange || format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+            && CVPixelBufferGetPlaneCount(pb) == 2 && CVPixelBufferGetWidthOfPlane(pb, 0) == 1920
+            && CVPixelBufferGetHeightOfPlane(pb, 0) == 1080
+    }
+    func setEnabled(_ value: Bool) {
+        // Short critical section. No inference waits: worker never holds the lock during work.
+        lock.lock(); defer { lock.unlock() }
+        if value == enabled { return }
+        enabled = value; epoch &+= 1; latest = nil; pauseUntil = 0
+    }
+    func backOff(until time: Double) {
+        lock.lock(); defer { lock.unlock() }
+        pauseUntil = time; latest = nil; epoch &+= 1
+    }
+    func offer(_ pb: CVPixelBuffer, rtp: UInt32, arrived: Double) {
+        guard Self.supported(pb), !Self.pressure, lock.try() else { return }
+        guard enabled, !failed, !busy, arrived >= pauseUntil else { lock.unlock(); return }
+        let ticket = epoch
+        busy = true
+        lock.unlock()
+        queue.async { [weak self] in self?.process(pb, rtp: rtp, arrived: arrived, ticket: ticket) }
+    }
+    func take(_ pb: CVPixelBuffer, rtp: UInt32, now: Double) -> Result {
+        guard Self.supported(pb) else { return .unsupported }
+        guard !Self.pressure, lock.try() else { return .miss }
+        defer { lock.unlock() }
+        guard enabled else { return .paused }
+        if failed { return .unsupported }
+        if now < pauseUntil { return .paused }
+        guard ready else { return .warming }
+        guard let out = latest else { return .miss }
+        guard now >= out.arrived, now - out.arrived <= Self.maxAge else { latest = nil; return .miss }
+        // Both object identity AND RTP timestamp must match; never reuse on a generated or later frame.
+        guard out.pixelBuffer === pb, out.rtp == rtp else { return .miss }
+        latest = nil
+        return .hit(out)
+    }
+    private func current(_ ticket: UInt64) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return enabled && epoch == ticket && !failed && CACurrentMediaTime() >= pauseUntil
+    }
+    private func process(_ pb: CVPixelBuffer, rtp: UInt32, arrived: Double, ticket: UInt64) {
+        var result: Output?
+        defer {
+            lock.lock()
+            if enabled && epoch == ticket, let result { latest = result }
+            busy = false
+            lock.unlock()
+        }
+        guard current(ticket), !Self.pressure else { return }
+        if model == nil {
+            do { try loadModel() }
+            catch {
+                lock.lock(); failed = true; lock.unlock()
+                log("OrbitLive", "Core ML model unavailable: \(error.localizedDescription)")
+                return
+            }
+            lock.lock(); ready = true; lock.unlock()
+            // Compiling/loading cannot meet this frame's deadline. Next decoded frame tries normally.
+            return
+        }
+        guard CACurrentMediaTime() - arrived < Self.maxAge,
+              let model, let input, prepare(pb, input: input), current(ticket), !Self.pressure else { return }
+        do {
+            let provider = try MLDictionaryFeatureProvider(dictionary: ["luma": MLFeatureValue(multiArray: input)])
+            let prediction = try model.prediction(from: provider)
+            guard CACurrentMediaTime() - arrived < Self.maxAge, current(ticket), !Self.pressure,
+                  let array = prediction.featureValue(for: "residual")?.multiArrayValue,
+                  let texture = makeResidual(array) else { return }
+            let end = CACurrentMediaTime()
+            guard end - arrived <= Self.maxAge else { return }
+            result = Output(pixelBuffer: pb, rtp: rtp, arrived: arrived, texture: texture, workMs: (end - arrived) * 1000)
+        } catch {
+            lock.lock(); failed = true; lock.unlock()
+            log("OrbitLive", "Core ML inference disabled for this session: \(error.localizedDescription)")
+        }
+    }
+    private func loadModel() throws {
+        guard let bytes = Data(base64Encoded: Self.encodedModel) else { throw Failure.model }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let url = folder.appendingPathComponent("OrbitCleanVisionLive.mlmodel")
+        try bytes.write(to: url, options: .atomic)
+        let compiled = try MLModel.compileModel(at: url)
+        var keepCompiled = false
+        defer { if !keepCompiled { try? FileManager.default.removeItem(at: compiled) } }
+        let config = MLModelConfiguration(); config.computeUnits = .cpuAndNeuralEngine
+        let loaded = try MLModel(contentsOf: compiled, configuration: config)
+        let workspace = try MLMultiArray(shape: [1, NSNumber(value: Self.height), NSNumber(value: Self.width)], dataType: .float32)
+        model = loaded; input = workspace; compiledModelURL = compiled; keepCompiled = true
+        log("OrbitLive", "640x360 model loaded (CPU+ANE allowed, GPU excluded); physical ANE use unverified")
+    }
+    private enum Failure: Error { case model }
+    private func prepare(_ pb: CVPixelBuffer, input: MLMultiArray) -> Bool {
+        // CPU mapping/scaling occurs only on worker. Pixel buffer stays retained until done.
+        guard CVPixelBufferLockBaseAddress(pb, .readOnly) == kCVReturnSuccess else { return false }
+        let didScale: Bool = {
+            defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+            guard let base = CVPixelBufferGetBaseAddressOfPlane(pb, 0) else { return false }
+            var src = vImage_Buffer(data: base, height: 1080, width: 1920, rowBytes: CVPixelBufferGetBytesPerRowOfPlane(pb, 0))
+            return scaled.withUnsafeMutableBytes { raw in
+                guard let p = raw.baseAddress else { return false }
+                var dst = vImage_Buffer(data: p, height: vImagePixelCount(Self.height), width: vImagePixelCount(Self.width), rowBytes: Self.width)
+                return vImageScale_Planar8(&src, &dst, nil, vImage_Flags(kvImageNoFlags)) == kvImageNoError
+            }
+        }()
+        guard didScale else { return false }
+        let full = CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        let black: Float = full ? 0 : 16, range: Float = full ? 255 : 219
+        let strides = input.strides.map(\.intValue)
+        guard strides.count == 3, strides[1] > 0, strides[2] > 0 else { return false }
+        let dest = input.dataPointer.assumingMemoryBound(to: Float.self)
+        for y in 0..<Self.height { for x in 0..<Self.width {
+            dest[y * strides[1] + x * strides[2]] = min(1, max(0, (Float(scaled[y * Self.width + x]) - black) / range))
+        } }
+        return true
+    }
+    private func makeResidual(_ array: MLMultiArray) -> MTLTexture? {
+        guard array.shape.map(\.intValue) == [1, Self.height, Self.width] else { return nil }
+        let strides = array.strides.map(\.intValue)
+        guard strides.count == 3, strides[1] > 0, strides[2] > 0 else { return nil }
+        var values = [Float16](repeating: 0, count: Self.width * Self.height)
+        let f32 = array.dataType == .float32 ? array.dataPointer.assumingMemoryBound(to: Float.self) : nil
+        let f16 = array.dataType == .float16 ? array.dataPointer.assumingMemoryBound(to: Float16.self) : nil
+        guard f32 != nil || f16 != nil else { return nil }
+        for y in 0..<Self.height { for x in 0..<Self.width {
+            let i = y * strides[1] + x * strides[2]
+            let raw: Float
+            if let f32 { raw = f32[i] } else if let f16 { raw = Float(f16[i]) } else { return nil }
+            guard raw.isFinite else { return nil }
+            // Model predicts residual ×16; clamp before upload and avoid padding artifacts near edges.
+            let edge = min(min(x, Self.width - 1 - x), min(y, Self.height - 1 - y))
+            let fade = min(1, Float(edge) / 3)
+            values[y * Self.width + x] = Float16(min(4.0/255, max(-4.0/255, raw / 16)) * fade)
+        } }
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r16Float, width: Self.width, height: Self.height, mipmapped: false)
+        d.storageMode = .shared; d.usage = .shaderRead
+        guard let texture = device.makeTexture(descriptor: d) else { return nil }
+        values.withUnsafeBytes { raw in
+            if let p = raw.baseAddress { texture.replace(region: MTLRegionMake2D(0, 0, Self.width, Self.height), mipmapLevel: 0, withBytes: p, bytesPerRow: Self.width * MemoryLayout<Float16>.stride) }
+        }
+        return texture
+    }
+}
+#endif
+
+#if os(iOS)
+/// Explicit one-shot capture, RAM only. Decoder thread does no pixel copies or GPU work.
+final class OrbitMotionCapture: @unchecked Sendable {
+    static let shared = OrbitMotionCapture()
+    struct Pair { let a: CVPixelBuffer; let b: CVPixelBuffer; let ticks: UInt32 }
+    private let lock = NSLock()
+    private var owner: ObjectIdentifier?
+    private var first: (CVPixelBuffer, UInt32)?
+    private var pair: Pair?
+    private var deadline: Double = 0
+    private var capturedAt: Double = 0
+    private var generation: UInt64 = 0
+    private func expire(after seconds: Double, ticket: UInt64) {
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now()+seconds) { [weak self] in
+            guard let self else { return }; self.lock.lock(); defer { self.lock.unlock() }
+            guard self.generation == ticket else { return }
+            self.owner=nil; self.first=nil; self.pair=nil
+        }
+    }
+    func arm(owner: ObjectIdentifier) {
+        lock.lock(); defer { lock.unlock() }
+        generation &+= 1; self.owner=owner; first=nil; pair=nil; deadline=CACurrentMediaTime()+8
+        expire(after:8,ticket:generation)
+    }
+    func offer(owner: ObjectIdentifier, pixel: CVPixelBuffer, rtp: UInt32, repeatFrame: Bool?, cut: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        guard self.owner == owner else { return }
+        guard CACurrentMediaTime() <= deadline else { self.owner=nil; first=nil; return }
+        guard repeatFrame == false, CVPixelBufferGetWidth(pixel)==1920, CVPixelBufferGetHeight(pixel)==1080 else { return }
+        let fmt=CVPixelBufferGetPixelFormatType(pixel)
+        guard fmt==kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange || fmt==kCVPixelFormatType_420YpCbCr8BiPlanarFullRange else { return }
+        if let (prior, ts)=first {
+            let ticks=rtp &- ts
+            if !cut, (1000...4500).contains(ticks), CVPixelBufferGetPixelFormatType(prior)==fmt {
+                pair=Pair(a:prior,b:pixel,ticks:ticks); capturedAt=CACurrentMediaTime(); first=nil; self.owner=nil
+                generation &+= 1; expire(after:600,ticket:generation)
+                return
+            }
+        }
+        first=(pixel,rtp)
+    }
+    func status() -> String {
+        lock.lock(); defer { lock.unlock() }
+        if pair != nil && CACurrentMediaTime()-capturedAt>600 { pair=nil }
+        if let pair { return String(format:"Bildpaar im RAM · %.1f ms Abstand",Double(pair.ticks)/90) }
+        if owner != nil && CACurrentMediaTime()<=deadline { return "Warte auf zwei verschiedene NV12-Bilder …" }
+        owner=nil; first=nil; return "Kein Bildpaar vorhanden. Optional im GTA-Menü aufnehmen."
+    }
+    func take() -> Pair? {
+        lock.lock(); defer { lock.unlock() }
+        defer { generation &+= 1; pair=nil; first=nil; owner=nil }
+        guard CACurrentMediaTime()-capturedAt<=600 else { return nil }
+        return pair
+    }
+    func clear() { lock.lock(); defer { lock.unlock() }; generation &+= 1; owner=nil; first=nil; pair=nil }
+}
+#endif
