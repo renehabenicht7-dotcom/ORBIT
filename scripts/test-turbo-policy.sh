@@ -17,6 +17,11 @@ source=Sources/Render/FrameGeneration.swift
 func check(_ condition: @autoclosure () -> Bool, _ why: String) {
     guard condition() else { fatalError(why) }
 }
+check(TurboPendingFramePriority.offer(pendingIsGenerated: false, incomingIsGenerated: true, protectsOriginals: true) == .keepOriginal, "Turbo retains queued real frame")
+check(TurboPendingFramePriority.offer(pendingIsGenerated: true, incomingIsGenerated: false, protectsOriginals: true) == .replace, "the newer original gets the slot")
+check(TurboPendingFramePriority.offer(pendingIsGenerated: nil, incomingIsGenerated: true, protectsOriginals: true) == .replace, "an idle slot may still show interpolation")
+check(TurboPendingFramePriority.offer(pendingIsGenerated: false, incomingIsGenerated: false, protectsOriginals: true) == .replace, "always keep the latest original")
+check(TurboPendingFramePriority.offer(pendingIsGenerated: false, incomingIsGenerated: true, protectsOriginals: false) == .replace, "other modes retain their prior behavior")
 func report(_ guardState: inout TurboDisplayGuard, at time: Double,
             submitted: Int = 301, dropped: Int, spacing: Double, shown: Int = 150,
             unconfirmed: Int = 0, seconds: Double = 5) -> TurboDisplayGuard.Transition? {
@@ -37,11 +42,13 @@ for i in [35.0, 40, 45, 50, 55] {
     check(report(&display, at: i, dropped: 12, spacing: 17.4, shown: 287) == nil, "no bouncing after second failure")
 }
 display = TurboDisplayGuard()
-check(report(&display, at: 5, submitted: 150, dropped: 100, spacing: 33) == nil, "do not respond to low stream FPS")
+check(report(&display, at: 5, submitted: 150, dropped: 100, spacing: 33) == nil, "do not misread native 30 fps display cadence")
 check(report(&display, at: 10, dropped: 152, spacing: 33.8, unconfirmed: 150) == nil, "do not trust unconfirmed output")
 check(report(&display, at: 15, dropped: 152, spacing: 33.8, seconds: 13) == nil, "ignore background gaps")
 check(report(&display, at: 20, dropped: 80, spacing: 28) == nil, "moderate incident needs confirmation")
 check(report(&display, at: 25, dropped: 85, spacing: 27) == .useOriginals, "sustained moderate incident")
+display = TurboDisplayGuard()
+check(report(&display, at: 5, submitted: 150, dropped: 74, spacing: 66.7, shown: 75) == .useOriginals, "detect a real 30-to-15 collapse")
 print("Turbo display guard: real-log window, cooldown, retry, confirmation and slow source: PASS")
 
 var governor = TurboFrameGovernor()
