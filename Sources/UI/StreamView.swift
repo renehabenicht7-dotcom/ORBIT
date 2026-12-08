@@ -762,6 +762,9 @@ struct StreamMenu: View {
                             }
                             if gtaDiagnosticsOpen {
 #if os(iOS)
+                                XboxToggleRow(id: "orbit-neural-live", title: "ArtCNN im Live-Stream",
+                                              detail: "Aus · noch nicht freigegeben. Lokale Modelle im Hardware-Labor testen.",
+                                              disabled: true, isOn: .constant(false))
                         if videoOutput == .airPlay {
                             Text("AirPlay-Empfänger am Fire TV öffnen. Dann am iPhone unter „Bildschirmsynchronisierung“ auswählen. HDMI-Kabel ggf. trennen.")
                                 .font(.caption)
@@ -852,6 +855,9 @@ struct StreamMenu: View {
                                 Image(systemName: advancedControls ? "chevron.up" : "chevron.down").foregroundStyle(Xbox.secondaryText)
                             }
                             if advancedControls {
+                                XboxToggleRow(id: "orbit-neural-live", title: "ArtCNN im Live-Stream",
+                                              detail: "Aus · noch nicht freigegeben. Lokale Modelle im Hardware-Labor testen.",
+                                              disabled: true, isOn: .constant(false))
                         if videoOutput == .airPlay {
                             Text("AirPlay-Empfänger am Fire TV öffnen. Dann am iPhone unter „Bildschirmsynchronisierung“ auswählen. HDMI-Kabel ggf. trennen.")
                                 .font(.caption)
