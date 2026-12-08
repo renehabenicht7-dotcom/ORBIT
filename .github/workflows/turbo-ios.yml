@@ -33,6 +33,16 @@ jobs:
           bash scripts/test-turbo-policy.sh
           bash scripts/test-gta-session-policy.sh
           bash scripts/test-turbo-telemetry.sh
+          bash scripts/test-orbit-adaptive.sh
+          bash scripts/test-orbit-live.sh
+          bash scripts/test-orbit-link.sh
+          bash scripts/test-orbit-calibration.sh
+          python3 scripts/test-orbit-motion.py
+          bash scripts/test-orbit-simple.sh
+          bash scripts/test-orbit-performance.sh
+          mkdir -p "$RUNNER_TEMP/orbit-coreml"
+          xcrun coremlcompiler compile scripts/orbit-cleanvision-v1.mlmodel "$RUNNER_TEMP/orbit-coreml"
+          xcrun coremlcompiler compile scripts/orbit-cleanvision-live.mlmodel "$RUNNER_TEMP/orbit-coreml"
 
       - name: Build unsigned iPhone app
         run: scripts/make-ipa.sh "$RUNNER_TEMP/turbo-ipa"
@@ -101,4 +111,39 @@ jobs:
             ${{ runner.temp }}/turbo-ipa/*.ipa
             ${{ runner.temp }}/turbo-ipa/SHA256SUMS.txt
           if-no-files-found: error
+          retention-days: 7
+
+      - name: Capture ORBIT Play on iOS Simulator (if available)
+        continue-on-error: true
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          udid=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; devices=json.load(sys.stdin)["devices"]; print(next((d["udid"] for os,items in reversed(list(devices.items())) if "iOS" in os for d in items if d["name"].startswith("iPhone")), ""))')
+          if [ -z "$udid" ]; then
+            echo "No iPhone simulator runtime; no native screenshots."
+            exit 0
+          fi
+          simout="$RUNNER_TEMP/orbit-simulator"
+          xcodebuild build -project iGreenLight.xcodeproj -scheme iGreenLight-iOS -configuration Debug \
+            -destination "id=$udid" -derivedDataPath "$simout" CODE_SIGNING_ALLOWED=NO >"$RUNNER_TEMP/orbit-simulator.log" 2>&1 || {
+              grep -E "error:|BUILD FAILED" "$RUNNER_TEMP/orbit-simulator.log" | tail -40 || true
+              exit 1
+            }
+          xcrun simctl boot "$udid" || true
+          xcrun simctl bootstatus "$udid" -b
+          xcrun simctl install "$udid" "$simout/Build/Products/Debug-iphonesimulator/iGreenLight.app"
+          shots="$RUNNER_TEMP/orbit-screenshots"
+          mkdir -p "$shots"
+          xcrun simctl launch "$udid" app.igreenlight.turbo --ui-demo
+          sleep 4
+          xcrun simctl io "$udid" screenshot "$shots/ORBIT-Play-Startseite.png"
+          xcrun simctl launch --terminate-running-process "$udid" app.igreenlight.turbo --ui-demo --orbit-preview-providers
+          sleep 4
+          xcrun simctl io "$udid" screenshot "$shots/ORBIT-Play-Anbieter.png"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: orbit-ios-screenshots
+          path: ${{ runner.temp }}/orbit-screenshots/*.png
+          if-no-files-found: ignore
           retention-days: 7
