@@ -229,7 +229,7 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
         lock.lock()
         guard requestedFrameGeneration == .turbo, !suspended,
               let transition = turboDisplayGuard.observe(
-                seconds: window.seconds, submitted: window.received, dropped: window.dropped,
+                seconds: window.seconds, submitted: window.realSubmitted, dropped: window.realDropped,
                 shownIntervals: window.shown.count, shownMeanMs: window.shown.mean,
                 unconfirmedIntervals: window.shownFromDrawTime, at: now
               ) else { lock.unlock(); return }
@@ -468,16 +468,28 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
             if item.generated { lock.unlock(); return }
             item.presentAt = nil
         }
-        var overwritten = 0, wake = false
+        var overwritten = 0, realOverwritten = 0, wake = false
         if paced {
             pacer.enqueue(item, rtp: rtp, at: now)
         } else {
-            if pending != nil { overwritten = 1 }
-            pending = item
+            let priority = TurboPendingFramePriority.offer(
+                pendingIsGenerated: pending?.generated, incomingIsGenerated: item.generated,
+                protectsOriginals: requestedFrameGeneration == .turbo
+            )
+            if priority == .keepOriginal {
+                overwritten = 1 // Only the incoming synthetic frame is intentionally discarded.
+            } else {
+                if let pending {
+                    overwritten = 1
+                    if !pending.generated { realOverwritten = 1 }
+                }
+                pending = item
+            }
             wake = scheduleRenderLocked()
         }
         lock.unlock()
-        pacing.arrived(at: now, rtp: rtp, dropped: overwritten)
+        pacing.arrived(at: now, rtp: rtp, dropped: overwritten,
+                       generated: item.generated, realDropped: realOverwritten)
         if wake { renderQueue.async { [weak self] in self?.drawArrivals() } }
     }
 
@@ -636,7 +648,8 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
             _ = turboDiagnostics.summary(at: tickTime)
             log("Pacing", "\(w.summary); stream step \(String(format: "%.2f ±%.2f ms", w.stream.mean, w.stream.sd))"
                 + (w.shownFromDrawTime > 0 ? "; \(w.shownFromDrawTime) intervals from draw times" : "")
-                + (onArrival ? "; drawn on arrival" : ""))
+                + (onArrival ? "; drawn on arrival" : "")
+                + "; original output queue: \(w.realDropped) lost / \(w.realSubmitted) submitted")
             DiagnosticsRecorder.current?.recordPacing(w)
         }
         if onArrival {
@@ -1486,6 +1499,8 @@ struct PacingWindow {
     var seconds = 0.0
     /// Frames from the decoder, and those replaced before a display tick took them (or dropped by the pacer).
     var received = 0, dropped = 0
+    /// Keep synthetic discards out of the automatic display guard's loss signal.
+    var realSubmitted = 0, realDropped = 0
     /// Display ticks, and those with no new frame to show.
     var ticks = 0, repeats = 0
     /// Intervals between decoded frames arriving, between their RTP timestamps (the server's cadence) and
@@ -1504,11 +1519,21 @@ struct PacingWindow {
 
     var json: [String: Any] {
         ["seconds": (seconds * 100).rounded() / 100, "received": received, "dropped": dropped, "ticks": ticks, "repeats": repeats,
+         "originalSubmitted": realSubmitted, "originalOverwritten": realDropped,
          "arrival": arrival.json, "stream": stream.json, "shown": shown.json, "shownFromDrawTime": shownFromDrawTime, "paced": paced]
     }
 }
 
 // BEGIN TURBO DISPLAY GUARD
+/// The single-slot path stays bounded. Turbo never trades a queued original for a synthetic picture.
+enum TurboPendingFramePriority: Equatable {
+    case replace, keepOriginal
+
+    static func offer(pendingIsGenerated: Bool?, incomingIsGenerated: Bool, protectsOriginals: Bool) -> Self {
+        protectsOriginals && pendingIsGenerated == false && incomingIsGenerated ? .keepOriginal : .replace
+    }
+}
+
 /// Measured after decoding/interpolation. Protect presentation, not the network or nominal game FPS.
 struct TurboDisplayGuard {
     enum Transition: Equatable { case useOriginals, retryTurbo }
@@ -1521,25 +1546,27 @@ struct TurboDisplayGuard {
 
     mutating func observe(seconds: Double, submitted: Int, dropped: Int, shownIntervals: Int,
                           shownMeanMs: Double, unconfirmedIntervals: Int, at now: Double) -> Transition? {
-        // Ignore suspension, missing present callbacks, and slow source streams.
-        guard (4.5...6.0).contains(seconds), Double(submitted) / seconds >= 48,
-              shownIntervals - unconfirmedIntervals >= 90, unconfirmedIntervals <= shownIntervals / 10,
+        // Ignore suspension, missing present callbacks, and very slow source streams.
+        guard (4.5...6.0).contains(seconds), Double(submitted) / seconds >= 24,
+              shownIntervals - unconfirmedIntervals >= 45, unconfirmedIntervals <= shownIntervals / 10,
               (1...100).contains(shownMeanMs), now.isFinite else {
             severeStreak = 0; healthyStreak = 0
             return nil
         }
+        let inputFPS = Double(submitted) / seconds
+        let expectedMs = 1000 / inputFPS
         let loss = Double(dropped) / Double(submitted)
         if protectsDisplay {
             guard !retried else { return nil } // one automatic probe per session / manual mode change
-            let healthy = loss <= 0.12 && shownMeanMs <= 21
+            let healthy = loss <= 0.12 && shownMeanMs <= max(21, expectedMs * 1.2)
             healthyStreak = healthy ? min(3, healthyStreak + 1) : 0
             guard now - fallbackSince >= 20, healthyStreak >= 3 else { return nil }
             protectsDisplay = false; retried = true; severeStreak = 0
             return .retryTurbo
         }
-        let severe = loss >= 0.25 && shownMeanMs >= 25
+        let severe = loss >= 0.25 && shownMeanMs >= max(25, expectedMs * 1.35)
         severeStreak = severe ? severeStreak + 1 : 0
-        guard severeStreak >= 2 || (loss >= 0.40 && shownMeanMs >= 28) else { return nil }
+        guard severeStreak >= 2 || (loss >= 0.40 && shownMeanMs >= max(28, expectedMs * 1.55)) else { return nil }
         protectsDisplay = true; fallbackSince = now; healthyStreak = 0; severeStreak = 0
         return .useOriginals
     }
@@ -1562,11 +1589,13 @@ final class PacingMeter: @unchecked Sendable {
     var current: String { lock.lock(); defer { lock.unlock() }; return summary }
 
     /// A decoded frame arrived; `dropped` frames were given up to make room for it.
-    func arrived(at now: Double, rtp: UInt32, dropped: Int) {
+    func arrived(at now: Double, rtp: UInt32, dropped: Int, generated: Bool = false, realDropped: Int = 0) {
         lock.lock(); defer { lock.unlock() }
         if windowStart == nil { windowStart = now }
         window.received += 1
         window.dropped += dropped
+        if !generated { window.realSubmitted += 1 }
+        window.realDropped += realDropped
         if let last = lastArrival { arrivals.append((now - last) * 1000) }
         if let last = lastRTP { streamSteps.append(Double(Int32(truncatingIfNeeded: rtp &- last)) / 90) }
         lastArrival = now; lastRTP = rtp
